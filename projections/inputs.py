@@ -40,7 +40,7 @@ QUERIES = {
     "stats": """
         select pg_id, pg_gameweek, pg_minutes, pg_starts, pg_xG, pg_xA, pg_defcons,
                pg_saves, pg_bonus, pg_yellow_cards, pg_points, pg_bps, pg_goals,
-               pg_assists, pg_clean_sheets, pg_goals_conceded, pg_pens_missed
+               pg_assists, pg_clean_sheets, pg_goals_conceded, pg_pens_missed, pg_red_cards
         from analytics.player_stats
     """,
 }

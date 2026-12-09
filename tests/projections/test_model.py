@@ -24,6 +24,7 @@ from model import (
     project,
     relative_price,
     star_ratings,
+    suspension_absences,
     team_matches,
     team_price_priors,
 )
@@ -356,3 +357,64 @@ def test_assume_fit_ignores_flag_and_recent_absence():
     assumed = minutes_model(injured, 5, fit).set_index("p_id").loc[4, "p_start"]
     assert assumed == pytest.approx(ModelConfig().start_prob_cap)
     assert assumed > normal
+
+
+# ---------------------------------------------------------------------------
+# Red-card bans
+# ---------------------------------------------------------------------------
+
+
+def _record(minutes: list[int], reds: list[int], matches: list[int] | None = None) -> pd.DataFrame:
+    """One player's gameweeks 1..n: minutes played, red cards, team matches."""
+    n = len(minutes)
+    return pd.DataFrame(
+        {"p_id": 7, "gw": range(1, n + 1), "n_matches": matches or [1] * n, "pg_minutes": minutes, "pg_red_cards": reds}
+    )
+
+
+def _banned(grid: pd.DataFrame, ban: int = 3) -> list[int]:
+    return grid.loc[suspension_absences(grid, ban), "gw"].tolist()
+
+
+def test_games_missed_after_a_red_card_are_a_ban():
+    # Sent off in GW2, missed three, back in GW6.
+    assert _banned(_record([90, 30, 0, 0, 0, 90], [0, 1, 0, 0, 0, 0])) == [3, 4, 5]
+
+
+def test_the_ban_ends_when_he_plays_again():
+    # A one-match ban, back for GW4, then dropped in GW5: GW5 is a real benching.
+    assert _banned(_record([90, 30, 0, 90, 0], [0, 1, 0, 0, 0])) == [3]
+    # Sent off but played the next game (appeal won): no ban.
+    assert _banned(_record([90, 30, 90, 0], [0, 1, 0, 0])) == []
+
+
+def test_the_ban_lasts_at_most_the_longest_suspension():
+    # Out for five after the red: only the first three are put down to the ban.
+    assert _banned(_record([30, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0])) == [2, 3, 4]
+    assert _banned(_record([30, 0, 0, 0], [1, 0, 0, 0]), ban=0) == []
+
+
+def test_a_double_gameweek_counts_as_two_matches_of_the_ban():
+    assert _banned(_record([30, 0, 0, 0], [1, 0, 0, 0], matches=[1, 2, 1, 1])) == [2, 3]
+
+
+def test_no_red_card_data_means_no_bans():
+    assert _banned(_record([30, 0, 0], [1, 0, 0]).drop(columns="pg_red_cards")) == []
+
+
+def test_a_ban_does_not_count_against_his_chance_of_starting():
+    inputs = league()
+    stats = inputs.stats.assign(pg_red_cards=0)
+    player = stats["pg_id"] == 4
+    stats.loc[player & (stats["pg_gameweek"] == 2), ["pg_minutes", "pg_red_cards"]] = [25, 1]
+    stats.loc[player & stats["pg_gameweek"].isin([3, 4]), ["pg_minutes", "pg_starts"]] = 0
+
+    with_reds = minutes_model(replace(inputs, stats=stats), 5, ModelConfig()).set_index("p_id").loc[4]
+    without = minutes_model(replace(inputs, stats=stats.drop(columns="pg_red_cards")), 5, ModelConfig())
+    without = without.set_index("p_id").loc[4]
+
+    assert with_reds["p_start"] == pytest.approx(ModelConfig().start_prob_cap)
+    assert without["p_start"] < 0.5  # read as dropped for the last two games
+    # The 25 minutes before the sending-off don't count towards a normal start.
+    assert with_reds["minutes_if_start"] == pytest.approx(90)
+    assert with_reds["p60_if_start"] == pytest.approx(1.0)

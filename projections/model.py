@@ -112,6 +112,13 @@ class ModelConfig:
     default_minutes_if_start: float = 80.0
     default_minutes_if_sub: float = 20.0
     default_p60_given_start: float = 0.85
+    # A red card bans a player for up to this many of his team's matches
+    # (Premier League: one for a second yellow or denying a goal, three for
+    # serious foul play or violent conduct). Games he misses straight after
+    # one, up to this many, are treated as a ban rather than a selection
+    # decision. The ban is taken to end at his next appearance, so a shorter
+    # ban followed by a genuine benching is mostly still seen.
+    red_card_ban_matches: int = 3
 
     # Availability: a flagged player's chance of playing recovers by this
     # share of the remaining gap per gameweek when FPL gives no return date.
@@ -207,7 +214,8 @@ class ModelInputs:
     stats:     pg_id, pg_gameweek, pg_minutes, pg_starts, pg_xg, pg_xa,
                pg_defcons, pg_saves, pg_bonus, pg_yellow_cards, pg_points, pg_bps,
                pg_goals, pg_assists, pg_clean_sheets, pg_goals_conceded,
-               pg_pens_missed
+               pg_pens_missed (optionally pg_red_cards, so games missed
+               through a ban aren't read as being dropped)
     penalties: p_id, gw_id, penalties_taken -- or None if penalty data is
                unavailable, in which case the model uses raw xG (penalties
                included) and doesn't project penalties separately.
@@ -839,6 +847,33 @@ def _counting_from(history: pd.DataFrame) -> pd.Series:
     return first_row.where(~joined_late, debut.reindex(first_row.index))
 
 
+def suspension_absences(grid: pd.DataFrame, ban_matches: int) -> pd.Series:
+    """Which rows of ``grid`` (one per player per team gameweek, in any
+    order, with p_id, gw, n_matches, pg_minutes and pg_red_cards) are games
+    missed through a red-card ban.
+
+    After a red card, the player's next gameweeks without minutes count
+    towards the ban until ``ban_matches`` of his team's matches have passed
+    or he plays again, whichever comes first.
+    """
+    absent = pd.Series(False, index=grid.index)
+    if ban_matches <= 0 or "pg_red_cards" not in grid:
+        return absent
+    sent_off = grid.loc[grid["pg_red_cards"] > 0, "p_id"].unique()
+    rows = grid[grid["p_id"].isin(sent_off)].sort_values(["p_id", "gw"])
+    for _, player in rows.groupby("p_id"):
+        remaining = 0.0
+        for index, row in player.iterrows():
+            if remaining > 0 and row["pg_minutes"] == 0:
+                absent[index] = True
+                remaining -= row["n_matches"]
+            else:
+                remaining = 0.0  # he played: any ban is over
+            if row["pg_red_cards"] > 0:
+                remaining = float(ban_matches)
+    return absent
+
+
 def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.DataFrame:
     """Per player: P(start), P(sub appearance), minutes when starting / from
     the bench, and P(60+ minutes | start), from his team's recent matches.
@@ -849,16 +884,23 @@ def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.Da
     signing) is judged from his debut: gameweeks before it, while he was
     registering or getting fit, say nothing about whether he's first choice.
     For players in the game from the start, a gameweek without minutes is an
-    unused squad place.
+    unused squad place -- except while serving a red-card ban (see
+    ``suspension_absences``), which says nothing about whether he's first
+    choice. The game he was sent off in still counts as a start, but its
+    minutes don't count towards how long his starts last.
     """
     sides = _team_fixtures(inputs.fixtures)
     team_gws = sides[sides["gw"] < as_of_gw].groupby(["team_id", "gw"]).size().rename("n_matches").reset_index()
-    history = _history(inputs, as_of_gw)[["pg_id", "pg_gameweek", "pg_minutes", "pg_starts"]]
+    columns = ["pg_id", "pg_gameweek", "pg_minutes", "pg_starts"]
+    history = _history(inputs, as_of_gw)
+    history = history[columns + (["pg_red_cards"] if "pg_red_cards" in history else [])]
 
     grid = inputs.players[["p_id", "p_team"]].merge(team_gws, left_on="p_team", right_on="team_id")
     grid = grid.merge(history, left_on=["p_id", "gw"], right_on=["pg_id", "pg_gameweek"], how="left")
     grid = grid[grid["gw"] >= grid["p_id"].map(_counting_from(history)).fillna(np.inf)]
-    grid[["pg_minutes", "pg_starts"]] = grid[["pg_minutes", "pg_starts"]].fillna(0.0)
+    grid = grid.assign(pg_red_cards=grid.get("pg_red_cards", 0.0))
+    grid[["pg_minutes", "pg_starts", "pg_red_cards"]] = grid[["pg_minutes", "pg_starts", "pg_red_cards"]].fillna(0.0)
+    grid = grid[~suspension_absences(grid, cfg.red_card_ban_matches)]
     if cfg.fit_players:
         # A player assumed fit: the games he's missed since his last
         # appearance were absences, not selection decisions.
@@ -869,18 +911,32 @@ def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.Da
 
     starts = grid["pg_starts"].clip(upper=grid["n_matches"])
     sub_only = ((grid["pg_minutes"] > 0) & (starts == 0)).astype(float)
+    # A sending-off cuts the game short, so its minutes say nothing about
+    # how long he usually plays.
+    timed = (grid["pg_red_cards"] == 0).astype(float)
     start_minutes = np.where(starts > 0, grid["pg_minutes"], 0.0)
     minutes_per_start = np.where(starts > 0, grid["pg_minutes"] / starts.replace(0, np.nan), 0.0)
     grid = grid.assign(
         w_matches=grid["w"] * grid["n_matches"],
         w_starts=grid["w"] * starts,
         w_subs=grid["w"] * sub_only,
-        w_start_minutes=grid["w"] * start_minutes,
-        w_sub_minutes=grid["w"] * np.where(sub_only > 0, grid["pg_minutes"], 0.0),
-        w_starts_60=grid["w"] * starts * (minutes_per_start >= 60),
+        w_timed_starts=grid["w"] * starts * timed,
+        w_timed_subs=grid["w"] * sub_only * timed,
+        w_start_minutes=grid["w"] * start_minutes * timed,
+        w_sub_minutes=grid["w"] * np.where(sub_only > 0, grid["pg_minutes"], 0.0) * timed,
+        w_starts_60=grid["w"] * starts * (minutes_per_start >= 60) * timed,
     )
     s = grid.groupby("p_id")[
-        ["w_matches", "w_starts", "w_subs", "w_start_minutes", "w_sub_minutes", "w_starts_60"]
+        [
+            "w_matches",
+            "w_starts",
+            "w_subs",
+            "w_timed_starts",
+            "w_timed_subs",
+            "w_start_minutes",
+            "w_sub_minutes",
+            "w_starts_60",
+        ]
     ].sum()
 
     out = pd.DataFrame(index=inputs.players["p_id"])
@@ -888,11 +944,12 @@ def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.Da
     matches = out["w_matches"].replace(0, np.nan)
     out["p_start"] = (out["w_starts"] / matches).fillna(0.0).clip(upper=cfg.start_prob_cap)
     out["p_sub"] = (out["w_subs"] / matches).fillna(0.0).clip(upper=1.0 - out["p_start"])
-    out["minutes_if_start"] = (out["w_start_minutes"] / out["w_starts"].replace(0, np.nan)).fillna(
-        cfg.default_minutes_if_start
+    timed_starts = out["w_timed_starts"].replace(0, np.nan)
+    out["minutes_if_start"] = (out["w_start_minutes"] / timed_starts).fillna(cfg.default_minutes_if_start)
+    out["minutes_if_sub"] = (out["w_sub_minutes"] / out["w_timed_subs"].replace(0, np.nan)).fillna(
+        cfg.default_minutes_if_sub
     )
-    out["minutes_if_sub"] = (out["w_sub_minutes"] / out["w_subs"].replace(0, np.nan)).fillna(cfg.default_minutes_if_sub)
-    out["p60_if_start"] = (out["w_starts_60"] / out["w_starts"].replace(0, np.nan)).fillna(cfg.default_p60_given_start)
+    out["p60_if_start"] = (out["w_starts_60"] / timed_starts).fillna(cfg.default_p60_given_start)
     return out[["p_start", "p_sub", "minutes_if_start", "minutes_if_sub", "p60_if_start"]].reset_index()
 
 
