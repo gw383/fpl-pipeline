@@ -1091,9 +1091,7 @@ def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.Da
     out["absent_run"] = pd.Series(absent_run).reindex(out.index).fillna(0).astype(int)
     if cfg.fit_players:
         out.loc[out.index.isin(cfg.fit_players), "absent_run"] = 0
-    return out[
-        ["p_start", "p_sub", "minutes_if_start", "minutes_if_sub", "p60_if_start", "absent_run"]
-    ].reset_index()
+    return out[["p_start", "p_sub", "minutes_if_start", "minutes_if_sub", "p60_if_start", "absent_run"]].reset_index()
 
 
 def return_factor(
