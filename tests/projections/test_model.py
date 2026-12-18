@@ -431,3 +431,47 @@ def test_a_long_injury_without_a_date_clears_slowly():
     result = result.pivot(index="p_id", columns="gw", values="availability")
     assert result.loc[1, 6] == result.loc[2, 6] == 0.0
     assert result.loc[1, 8] < 0.2 < 0.6 < result.loc[2, 8]
+
+
+# ---------------------------------------------------------------------------
+# If starting, and the per-gameweek table
+# ---------------------------------------------------------------------------
+
+
+def test_points_if_starting():
+    from model import POINT_COMPONENTS
+
+    fixtures = project(league(), 5).fixtures
+    # Starting every match he's fit for is worth at least his projection,
+    # and the categories still add up.
+    assert (fixtures["xpts_if_start"] >= fixtures["xpts"] - 1e-9).all()
+    total = fixtures[[f"{c}_if_start" for c in POINT_COMPONENTS]].sum(axis=1)
+    np.testing.assert_allclose(total, fixtures["xpts_if_start"])
+    assert fixtures["start_prob_if_fit"].between(0, 1).all()
+    # A player rotated in and out gains the most from being assumed to start.
+    gain = fixtures["xpts_if_start"] - fixtures["xpts"]
+    rotated = fixtures["start_prob_if_fit"] < 0.5
+    if rotated.any() and (~rotated).any():
+        assert gain[rotated].mean() > gain[~rotated].mean()
+
+
+def test_gameweek_projection_matches_the_fixtures():
+    from model import gameweek_projection
+
+    projection = project(league(extra_fixtures=[(5, 1, 2)]), 5)
+    by_gw = gameweek_projection(projection)
+    assert not by_gw.duplicated(["p_id", "gw"]).any()
+    assert by_gw["gw_index"].min() == 0 and by_gw["gw_index"].max() == len(projection.horizon_gws) - 1
+    totals = by_gw.groupby("p_id")["xpts"].sum()
+    expected = projection.players.set_index("p_id")["xpts_horizon"]
+    np.testing.assert_allclose(totals.reindex(expected.index).fillna(0), expected)
+    # Team 1's double gameweek is one row with two fixtures.
+    assert by_gw[(by_gw["p_id"] == 4) & (by_gw["gw"] == 5)]["fixtures"].item() == 2
+
+
+def test_a_longer_horizon_leaves_the_first_gameweeks_unchanged():
+    short = project(league(), 3).fixtures
+    long = project(league(), 3, replace(ModelConfig(), horizon=8)).fixtures
+    merged = short.merge(long, on=["p_id", "f_id"], suffixes=("", "_long"))
+    assert len(merged) == len(short)
+    np.testing.assert_allclose(merged["xpts"], merged["xpts_long"])

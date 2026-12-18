@@ -10,6 +10,10 @@ Writes three tables to the analytics schema:
   0-10 star rating the dashboard shows;
 * ``player_projection`` -- one row per player per upcoming fixture;
 * ``team_rating``       -- each team's attack, defence and defensive-actions-allowed multipliers;
+* ``player_gameweek_projection`` -- one row per player per gameweek for the
+  next ``GAMEWEEKS_AHEAD`` gameweeks: expected points by category, and the
+  same if he starts whenever he's fit (the dashboard's rankings over 1-10
+  gameweeks);
 * ``player_gameweek_expected`` -- what the model expected from every player in
   each gameweek that has started, predicted from the data before it (so the
   dashboard can show expected next to actual points). Each gameweek is
@@ -20,14 +24,21 @@ from __future__ import annotations
 
 import logging
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pandas as pd
 
 from inputs import load_expected_gameweeks, load_inputs, write_gameweek_expectations, write_projection
-from model import ModelConfig, ModelInputs, next_gameweek, project
+from model import ModelConfig, ModelInputs, gameweek_projection, next_gameweek, project
 
 logger = logging.getLogger(__name__)
+
+# How far ahead the per-gameweek table goes. The player ratings (and their
+# "next 5") keep the model's own horizon; the first gameweeks of both are
+# the same numbers, as nothing in a fixture's projection depends on how many
+# come after it.
+GAMEWEEKS_AHEAD = 10
 
 
 def validate(projection) -> None:
@@ -89,9 +100,11 @@ def main() -> int:
         logger.info("No upcoming gameweeks -- the season is over, nothing to project.")
         return 0
 
-    projection = project(inputs, as_of_gw, ModelConfig())
+    cfg = ModelConfig()
+    projection = project(inputs, as_of_gw, cfg)
     validate(projection)
-    write_projection(projection, inputs.players)
+    ahead = project(inputs, as_of_gw, replace(cfg, horizon=max(GAMEWEEKS_AHEAD, cfg.horizon)))
+    write_projection(projection, inputs.players, gameweeks=gameweek_projection(ahead))
     return 0
 
 

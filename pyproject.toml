@@ -33,5 +33,5 @@ known-first-party = [
     "backtest", "inputs", "league", "model", "plan", "run",
     "data_file", "export_data", "publish_data",
     "best_xi", "charts", "data_source", "manager_loader", "runtime_env", "run_pipeline", "components", "database",
-    "formatting", "queries", "sample_data", "settings", "theme",
+    "formatting", "fpl_live", "planner", "queries", "ranking_window", "sample_data", "settings", "theme",
 ]

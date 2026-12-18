@@ -200,6 +200,10 @@ For a player in one fixture (`xmins` = expected minutes):
 
 A gameweek's expected points is the sum over the player's fixtures in it: zero for a blank, two fixtures' worth for a double.
 
+**If starting.** Each fixture is also scored as if the player starts whenever he's fit: P(start) = availability, no appearances off the bench, everything else the same (his bonus keeps the fixture's scaling, as only he changes). This is the Rankings page's "if starting" view. It is shown only for players whose chance of starting when available, `start_prob_if_fit` (expected starts ÷ availability, including extra starts when team-mates are out), is at least a threshold. Per-90 rates from a handful of cameo minutes aren't shrunk enough to stand in for a starter's, so without it the top of the list is squad players. With it, the view asks: who scores most if he gets the starts he realistically could?
+
+**Ten gameweeks ahead.** `player_gameweek_projection` holds the next ten gameweeks per player. Nothing in a fixture's projection depends on how many fixtures come after it, so its first five gameweeks are exactly the ratings' "next 5". Further out the uncertainty is wider (injuries, form and team news that haven't happened yet), but the projection is a fair central estimate.
+
 ## The star rating
 
 The star rating is **relative to the week**. It is built from expected points per gameweek over the next five gameweeks (a blank gameweek counts as zero):

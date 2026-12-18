@@ -1375,6 +1375,70 @@ def penalty_shares(f: pd.DataFrame) -> pd.Series:
     return shares
 
 
+def score_fixtures(
+    f: pd.DataFrame,
+    p_start: pd.Series,
+    p_sub: pd.Series,
+    bonus: BonusModel,
+    cfg: ModelConfig,
+    bonus_scale: pd.Series | None = None,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Expected points in each fixture by scoring category, given each
+    player's chance of starting and of coming off the bench.
+
+    Bonus is zero-sum: about 6 points go to each match's top BPS scorers. The
+    scenarios decide who is likely to get them; each fixture is scaled so its
+    players share the known total. Returns the scored fixtures and that
+    scale, so a what-if (e.g. one player certain to start) can reuse it
+    instead of shrinking everyone else's bonus.
+    """
+    f = f.copy()
+    f["p_start"], f["p_sub"] = p_start, p_sub
+    pos = f["p_position"].astype(int)
+    f["xmins"] = p_start * f["minutes_if_start"] + p_sub * f["minutes_if_sub"]
+    f["p_appear"] = p_start + p_sub
+    f["p_60"] = p_start * f["p60_if_start"]
+    nineties = f["xmins"] / 90.0
+    start_nineties = f["minutes_if_start"] / 90.0
+
+    f["xg"] = f["xg_p90"] * nineties * f["attack_context"]
+    f["xa"] = f["xa_p90"] * nineties * f["attack_context"]
+    f["cs_prob"] = goals_zero_prob(f["opp_xg"], cfg.goals_dispersion)
+
+    f["xpens"] = f["team_pens"] * penalty_shares(f)
+    f["pts_appearance"] = f["p_appear"] + f["p_60"]
+    f["pts_goals"] = pos.map(GOAL_POINTS) * f["xg"]
+    f["pts_penalties"] = f["xpens"] * (
+        cfg.penalty_conversion * pos.map(GOAL_POINTS) + (1 - cfg.penalty_conversion) * PENALTY_MISS_POINTS
+    )
+    f["pts_assists"] = ASSIST_POINTS * f["xa"]
+    f["pts_clean_sheet"] = pos.map(CLEAN_SHEET_POINTS) * f["p_60"] * f["cs_prob"]
+
+    is_back = pos.isin([1, 2]).to_numpy()
+    conceded = goals_expected_floor_div(f["opp_xg"] * start_nineties, GOALS_CONCEDED_PER_POINT, cfg.goals_dispersion)
+    f["pts_goals_conceded"] = np.where(is_back, -p_start * conceded, 0.0)
+
+    saves = poisson_expected_floor_div(f["saves_p90"] * start_nineties * f["defence_context"], SAVES_PER_POINT)
+    f["pts_saves"] = np.where(pos == 1, p_start * saves, 0.0)
+
+    defcon = np.zeros(len(f))
+    for position, threshold in DEFCON_THRESHOLD.items():
+        mask = (pos == position).to_numpy()
+        if mask.any():
+            mu = (f["defcons_p90"] * start_nineties * f["defcon_context"])[mask]
+            defcon[mask] = DEFCON_POINTS * p_start[mask] * negbin_at_least(mu, threshold, cfg.defcon_dispersion)
+    f["pts_defcon"] = defcon
+
+    f["pts_bonus"] = expected_bonus(f, bonus, cfg)
+    if bonus_scale is None:
+        fixture_total = f.groupby("f_id")["pts_bonus"].transform("sum")
+        bonus_scale = (bonus.per_match / fixture_total.where(fixture_total > 0)).fillna(0.0)
+    f["pts_bonus"] *= bonus_scale
+    f["pts_cards"] = -f["yellow_p90"] * nineties
+    f["xpts"] = f[POINT_COMPONENTS].sum(axis=1)
+    return f, bonus_scale
+
+
 def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) -> Projection:
     """Expected points for every player in every fixture of the
     ``cfg.horizon`` gameweeks from ``as_of_gw``, using only data from
@@ -1492,6 +1556,7 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
     )
     f["p_start"] = f["p_start"] * f["return_factor"]
 
+    f["p_start_fit"] = f["p_start"]  # his chance of starting when fit, before any absence
     p_start = f["p_start"] * f["availability"]
     p_sub = f["p_sub"] * f["availability"]
     f["p_start"], f["p_sub"] = p_start, p_sub
@@ -1499,53 +1564,26 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
         f["p_start"] = next_man_up(f, starters_per_match(inputs, as_of_gw, cfg), cfg)
         # A start replaces a sub appearance, not adds to it.
         f["p_sub"] = np.minimum(f["p_sub"], (f["availability"] - f["p_start"]).clip(lower=0.0))
-        p_start, p_sub = f["p_start"], f["p_sub"]
-    f["xmins"] = p_start * f["minutes_if_start"] + p_sub * f["minutes_if_sub"]
-    f["p_appear"] = p_start + p_sub
-    f["p_60"] = p_start * f["p60_if_start"]
-    nineties = f["xmins"] / 90.0
-    start_nineties = f["minutes_if_start"] / 90.0
+    # Chance he starts when he's available: the rotation risk alone, with any
+    # extra starts from team-mates being out. A player who's out uses his
+    # usual chance, so a regular starter still counts as one while injured.
+    fit = f["availability"] > 0.05
+    f["start_prob_if_fit"] = np.where(fit, f["p_start"] / f["availability"].where(fit, 1.0), f["p_start_fit"])
+    f["start_prob_if_fit"] = f["start_prob_if_fit"].clip(0.0, 1.0)
 
-    f["xg"] = f["xg_p90"] * nineties * f["attack_context"]
-    f["xa"] = f["xa_p90"] * nineties * f["attack_context"]
-    f["cs_prob"] = goals_zero_prob(f["opp_xg"], cfg.goals_dispersion)
-
-    f["xpens"] = f["team_pens"] * penalty_shares(f)
-    f["pts_appearance"] = f["p_appear"] + f["p_60"]
-    f["pts_goals"] = pos.map(GOAL_POINTS) * f["xg"]
-    f["pts_penalties"] = f["xpens"] * (
-        cfg.penalty_conversion * pos.map(GOAL_POINTS) + (1 - cfg.penalty_conversion) * PENALTY_MISS_POINTS
-    )
-    f["pts_assists"] = ASSIST_POINTS * f["xa"]
-    f["pts_clean_sheet"] = pos.map(CLEAN_SHEET_POINTS) * f["p_60"] * f["cs_prob"]
-
-    is_back = pos.isin([1, 2]).to_numpy()
-    conceded = goals_expected_floor_div(f["opp_xg"] * start_nineties, GOALS_CONCEDED_PER_POINT, cfg.goals_dispersion)
-    f["pts_goals_conceded"] = np.where(is_back, -p_start * conceded, 0.0)
-
-    saves = poisson_expected_floor_div(f["saves_p90"] * start_nineties * f["defence_context"], SAVES_PER_POINT)
-    f["pts_saves"] = np.where(pos == 1, p_start * saves, 0.0)
-
-    defcon = np.zeros(len(f))
-    for position, threshold in DEFCON_THRESHOLD.items():
-        mask = (pos == position).to_numpy()
-        if mask.any():
-            mu = (f["defcons_p90"] * start_nineties * f["defcon_context"])[mask]
-            defcon[mask] = DEFCON_POINTS * p_start[mask] * negbin_at_least(mu, threshold, cfg.defcon_dispersion)
-    f["pts_defcon"] = defcon
-
-    # Bonus is zero-sum: about 6 points go to each match's top BPS scorers.
-    # The scenarios decide who is likely to get them; scale each fixture so
-    # its players share the known total.
-    f["pts_bonus"] = expected_bonus(f, bonus, cfg)
-    fixture_total = f.groupby("f_id")["pts_bonus"].transform("sum")
-    f["pts_bonus"] *= (bonus.per_match / fixture_total.where(fixture_total > 0)).fillna(0.0)
-    f["pts_cards"] = -f["yellow_p90"] * nineties
-    f["xpts"] = f[POINT_COMPONENTS].sum(axis=1)
+    f, bonus_scale = score_fixtures(f, f["p_start"], f["p_sub"], bonus, cfg)
+    # The same fixture if he starts whenever he's fit: no rotation, no coming
+    # off the bench. Everyone else is as before, so his bonus is scaled like
+    # the real projection's.
+    starting = score_fixtures(f, f["availability"], pd.Series(0.0, index=f.index), bonus, cfg, bonus_scale)[0]
+    f["xpts_if_start"] = starting["xpts"]
+    for column in POINT_COMPONENTS:
+        f[f"{column}_if_start"] = starting[column]
 
     fixture_columns = [
         "p_id", "f_id", "gw", "team_id", "opponent_id", "is_home", "availability", "p_start", "p_sub",
-        "p_appear", "p_60", "xmins", "minutes_if_start", "xg", "xa", "xpens", "team_xg", "opp_xg", "cs_prob", *POINT_COMPONENTS, "xpts",
+        "p_appear", "p_60", "xmins", "minutes_if_start", "start_prob_if_fit", "xg", "xa", "xpens", "team_xg", "opp_xg", "cs_prob", *POINT_COMPONENTS, "xpts",
+        "xpts_if_start", *(f"{c}_if_start" for c in POINT_COMPONENTS),
     ]  # fmt: skip
     fixtures_out = f[fixture_columns].sort_values(["p_id", "gw", "f_id"]).reset_index(drop=True)
 
@@ -1623,6 +1661,29 @@ def summarise(
     out["star_typical_xpts"], out["star_best_xpts"] = typical, best
     out["position_rank"] = out.groupby("p_position")["xpts_horizon"].rank(method="first", ascending=False).astype(int)
     return out.reset_index()
+
+
+def gameweek_projection(projection: Projection) -> pd.DataFrame:
+    """One row per player per gameweek of the projection (a double
+    gameweek's fixtures summed, a blank has no row): expected points by
+    category, the same if he starts whenever he's fit (``*_if_start``),
+    expected minutes, starts and appearances, his chance of starting (with
+    and without injury/suspension risk) and of being available.
+
+    Lets the dashboard rank players over any number of gameweeks ahead, up to
+    the projection's horizon.
+    """
+    if_start = ["xpts_if_start", *(f"{c}_if_start" for c in POINT_COMPONENTS)]
+    by_gw = projection.fixtures.groupby(["p_id", "gw"])
+    out = by_gw[[*POINT_COMPONENTS, "xpts", *if_start, "xmins", "p_start", "p_appear", "xg", "xa"]].sum()
+    out = out.rename(columns={"p_start": "xstarts", "p_appear": "xappearances"})
+    out["fixtures"] = by_gw["f_id"].nunique()
+    out["start_prob"] = by_gw["p_start"].mean()
+    out["start_prob_if_fit"] = by_gw["start_prob_if_fit"].mean()
+    out["availability"] = by_gw["availability"].min()
+    out = out.reset_index()
+    out["gw_index"] = out["gw"].map({gw: i for i, gw in enumerate(projection.horizon_gws)}).astype(int)
+    return out
 
 
 def star_ratings(xpts_per_gw: pd.Series, xmins_per_gw: pd.Series, cfg: ModelConfig) -> tuple[pd.Series, float, float]:

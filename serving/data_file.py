@@ -69,7 +69,7 @@ TABLES = (
     "manager_transfers",
 )
 # Exported when present (written by newer versions of the projection run).
-OPTIONAL_TABLES = ("player_gameweek_expected",)
+OPTIONAL_TABLES = ("player_gameweek_expected", "player_gameweek_projection")
 
 # Lookup columns worth an index: (table, columns).
 INDEXES = (
@@ -86,6 +86,7 @@ INDEXES = (
     ("manager_gameweek_history", ("m_id",)),
     ("manager_transfers", ("m_id",)),
     ("player_gameweek_expected", ("gw",)),
+    ("player_gameweek_projection", ("p_id",)),
 )
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # what SQLite's datetime('now') returns, so the two compare
