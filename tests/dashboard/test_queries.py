@@ -133,7 +133,7 @@ def test_top_rated_and_differentials(league):
     assert len(midfielders) == (rating["p_position"] == 3).sum() and (midfielders["p_position"] == 3).all()
 
     merged = rating.merge(league["players"], on="p_id")
-    eligible = merged[(merged["p_ownership"] <= 10) & (merged["xmins_next_gw"] >= 60)]
+    eligible = merged[(merged["p_ownership"] <= 10) & (merged["start_prob_next_gw"] >= 0.7)]
     differentials = player_stats.get_in_form_differentials(max_ownership=10.0, limit=12)
     assert len(differentials) == min(12, len(eligible))
     assert differentials["xpts_horizon"].tolist() == sorted(eligible["xpts_horizon"], reverse=True)[:12]

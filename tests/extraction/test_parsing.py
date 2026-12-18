@@ -150,3 +150,37 @@ class TestPlayerHistory:
 def test_previous_seasons():
     assert previous_seasons("2026-27", 2) == ["2025-26", "2024-25"]
     assert previous_seasons("2000-01", 1) == ["1999-00"]
+
+
+class TestPlLineups:
+    LINEUPS = {
+        "home_team": {
+            "teamId": "91",
+            "formation": {"lineup": [["457569"], ["54469", "463981"]], "subs": ["230650"]},
+        },
+        "away_team": {
+            "teamId": "88",
+            "formation": {"lineup": [["473284"]], "subs": []},
+        },
+    }
+
+    def test_starters_and_bench_with_codes(self):
+        from pl_lineups import parse_lineups
+
+        rows = parse_lineups(2645325, self.LINEUPS, matchweek=14)
+        roles = {(row["team_code"], row["player_code"]): row["role"] for row in rows}
+        assert roles == {
+            (91, 457569): "start",
+            (91, 54469): "start",
+            (91, 463981): "start",
+            (91, 230650): "bench",
+            (88, 473284): "start",
+        }
+        assert {(row["home_team_code"], row["away_team_code"], row["match_id"], row["event_id"]) for row in rows} == {
+            (91, 88, "2645325", 14)
+        }
+
+    def test_match_without_team_sheets(self):
+        from pl_lineups import parse_lineups
+
+        assert parse_lineups(1, {}, 1) == []

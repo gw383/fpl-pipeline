@@ -9,6 +9,7 @@ select
     p.team_h_difficulty  as home_difficulty,
     p.team_a_difficulty  as away_difficulty,
     p.finished           as finished,
+    p.kickoff_time       as kickoff_time,
     s.id                 as season
 from {{ source('raw', 'raw_fixtures') }} p
 {{ join_current_season('p') }}

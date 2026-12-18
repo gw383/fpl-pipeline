@@ -172,7 +172,8 @@ def test_availability_rules():
     )
     result = availability(players, _horizon(), ModelConfig()).pivot(index="p_id", columns="gw", values="availability")
     assert list(result.loc[1]) == [1.0, 1.0, 1.0]
-    assert result.loc[2, 6] == 0.75 and result.loc[2, 7] == pytest.approx(0.875)
+    back = ModelConfig().return_rate_by_absence[1]  # a fresh knock: back next match with this chance
+    assert result.loc[2, 6] == 0.75 and result.loc[2, 7] == pytest.approx(1 - 0.25 * (1 - back))
     assert list(result.loc[3]) == [0.0, 0.0, 0.0]
     assert list(result.loc[4]) == [0.0, 0.0, 1.0]  # back after the 17 Oct deadline
 
@@ -418,3 +419,15 @@ def test_a_ban_does_not_count_against_his_chance_of_starting():
     # The 25 minutes before the sending-off don't count towards a normal start.
     assert with_reds["minutes_if_start"] == pytest.approx(90)
     assert with_reds["p60_if_start"] == pytest.approx(1.0)
+
+
+def test_a_long_injury_without_a_date_clears_slowly():
+    players = pd.DataFrame(
+        [(1, "i", 0.0, "Knee injury - Unknown return date"), (2, "i", 0.0, "Knock - Unknown return date")],
+        columns=["p_id", "p_status", "p_chance_of_playing", "p_news"],
+    )
+    runs = pd.Series({1: 10, 2: 0})  # out for ten matches already; just picked up a knock
+    result = availability(players, _horizon(), ModelConfig(), absent_run=runs)
+    result = result.pivot(index="p_id", columns="gw", values="availability")
+    assert result.loc[1, 6] == result.loc[2, 6] == 0.0
+    assert result.loc[1, 8] < 0.2 < 0.6 < result.loc[2, 8]

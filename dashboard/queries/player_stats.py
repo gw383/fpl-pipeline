@@ -40,6 +40,9 @@ RATING_COLUMNS = """
     xpts_horizon,
     xpts_per_gw,
     xmins_next_gw,
+    start_prob_next_gw,
+    xstarts_horizon,
+    minutes_if_start,
     availability_next_gw,
     fixtures_in_horizon,
     pts_appearance,
@@ -312,7 +315,7 @@ def get_in_form_differentials(max_ownership: float = 10.0, limit: int = 20) -> p
         from analytics.player_rating pr
         inner join analytics.players pl on pl.p_id = pr.p_id
         where pl.p_ownership <= :max_ownership
-          and pr.xmins_next_gw >= 60
+          and pr.start_prob_next_gw >= 0.7
         order by pr.xpts_horizon desc
         limit :limit
         """,

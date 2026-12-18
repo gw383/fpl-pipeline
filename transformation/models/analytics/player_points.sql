@@ -73,11 +73,15 @@ select
 
     ps.pg_assists * 3 as pf_assists,
 
-    -- Defensive contributions: 2 points for every 10 actions (DEF) or 12
-    -- actions (MID/FWD); goalkeepers can't earn these.
+    -- Defensive contributions: 2 points for reaching 10 actions (DEF) or 12
+    -- (MID/FWD) in a match, capped at 2 a match however many he makes;
+    -- goalkeepers can't earn these. A double gameweek's combined count
+    -- can't be split by match, so 20+ (24+) there is read as both matches.
     case
-        when p.p_position = 2      then floor(ps.pg_defcons / 10.0) * 2
-        when p.p_position in (3, 4) then floor(ps.pg_defcons / 12.0) * 2
+        when p.p_position = 2       and ps.pg_defcons >= 20 and gw_n.n_matches > 1 then 4
+        when p.p_position in (3, 4) and ps.pg_defcons >= 24 and gw_n.n_matches > 1 then 4
+        when p.p_position = 2       and ps.pg_defcons >= 10 then 2
+        when p.p_position in (3, 4) and ps.pg_defcons >= 12 then 2
         else 0
     end as pf_defcon,
 
@@ -87,6 +91,16 @@ select
 from {{ ref('player_stats') }} ps
 left join {{ ref('players') }} p on ps.pg_id = p.p_id
 left join {{ ref('gameweeks') }} gw on ps.pg_gameweek = gw.gw_id
+left join (
+    -- Matches each team plays per gameweek (2 in a double gameweek).
+    select team_id, gw_id, count(*) as n_matches
+    from (
+        select f_home_team as team_id, f_gameweek as gw_id from {{ ref('fixtures') }}
+        union all
+        select f_away_team as team_id, f_gameweek as gw_id from {{ ref('fixtures') }}
+    ) sides
+    group by team_id, gw_id
+) gw_n on gw_n.team_id = p.p_team and gw_n.gw_id = ps.pg_gameweek
 
 {% if is_incremental() %}
 where gw.gw_deadline_time >= dateadd(day, -{{ var('player_points_lookback_days') }}, getdate())

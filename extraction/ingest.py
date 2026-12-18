@@ -20,6 +20,7 @@ from event_live import ingest_event_live
 from fixtures import ingest_fixtures
 from managers import ensure_manager_tables, ingest_managers, known_manager_ids
 from pl_events import ensure_goal_events_table, ingest_past_goal_events, ingest_pl_goal_events
+from pl_lineups import ensure_lineups_table, ingest_pl_lineups
 from player_history import ensure_history_tables, ingest_player_history
 
 logger = logging.getLogger("ingest")
@@ -46,6 +47,15 @@ def run_pipeline(refetch_all: bool = False, refetch_history: bool = False) -> No
     except Exception as exc:  # a third-party API shouldn't block the FPL load
         logger.warning("PL goal events: skipped (%s)", exc)
         ensure_goal_events_table(engine)
+
+    # Team sheets from the same API: who started, who was on the bench and
+    # who wasn't in the squad, so the model can tell an injury from being
+    # dropped. Optional in the same way.
+    try:
+        ingest_pl_lineups(engine, gameweeks, refetch_all=refetch_all)
+    except Exception as exc:
+        logger.warning("PL team sheets: skipped (%s)", exc)
+        ensure_lineups_table(engine)
 
     # Players' previous Premier League seasons (a prior for the projection
     # model). Once a season: only players not loaded yet are fetched. The

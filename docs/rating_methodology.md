@@ -80,19 +80,73 @@ That's deliberate: most five-game hot streaks don't last, but a genuine breakout
 
 ### 3. Minutes and availability
 
-From the player's team's recent matches since he arrived (steeply weighted, `minutes_decay = 0.60`, so the last game matters most). A player added to FPL mid-season is judged from his debut, so weeks spent registering or getting fit as a new signing don't count as being dropped:
+The minutes model answers two separate questions: **will he be available**, and **if he is, will he start?** FPL's injury flags answer the first. The player's own selection record answers the second, but only once absences are taken out of it. Otherwise a regular who misses three games with a hamstring looks like a player who was dropped three times, and stays marked down after he's fit again.
 
-- the chance he **starts**, capped at 95% because even ever-presents get rested or injured;
-- the chance of a **substitute appearance**;
-- his typical minutes when starting or coming on, and the chance a start lasts **60+ minutes**.
+#### Team sheets: absent or dropped?
 
-FPL's availability flags scale these:
+FPL's data says a player played 0 minutes, but not why. The Premier League's match API publishes every team sheet (the starting eleven and the named substitutes), loaded into [`player_matchday_squads`](../transformation/models/analytics/player_matchday_squads.sql). Each player's match is then one of:
+
+| Team sheet | What it says |
+|---|---|
+| Started | Picked |
+| Named on the bench | Fit, but not picked: a selection decision |
+| Not in the squad | For a regular: injured, ill or suspended. For a squad player: possibly just left out |
+
+A game a player missed while **out of the squad** counts as an absence, not a selection decision, if he was established by then: at least half of the matches he'd been named for were starts, weighted towards recent ones (`squad_established_share`). Absences are dropped from his record, as games missed through a red-card ban already were. A squad player who's left out still counts as not picked.
+
+Why it matters, from this season's team sheets: a regular who keeps his place starts 84% of the next match. One who is out of the squad stays out 68% of the time, because absences are mostly injuries that last. Counting those games as "not picked" was the main reason a fit regular could show 50 expected minutes.
+
+#### His chance of starting when available
+
+From his team's matches since he arrived, absences taken out:
+
+- **Short and long memory, blended.** 60% from recent matches (`minutes_decay = 0.5`, so the last game matters most) and 40% from the whole season (`minutes_long_decay = 0.9`). A benching is real information (established starters who were benched started only about half of their next matches), so one game on the bench still moves a season-long regular from 95% to about 65%. The long memory stops a spell of rotation from wiping out a season as a regular, while a genuine loss of place still shows within two or three games through the short one. Tested on fit players (named in the squad), the blend predicts who starts better than either memory alone.
+- **Capped at 95%**, because even ever-presents get rested.
+- A player added to FPL mid-season is judged from his debut, so weeks spent registering or getting fit as a new signing don't count as being dropped.
+- His typical minutes when starting or coming on, the chance of a **substitute appearance**, and the chance a start lasts **60+ minutes** come from the same record.
+
+#### Coming back from an absence
+
+A player back from injury is often eased in from the bench. From the team sheets, established starters coming back started 63% of their first match after missing one game, about 30–50% after missing two or three, and rarely after a long layoff. In the second match back they started 76%. So in his first match back his usual chance of starting is multiplied by `return_start_factor` (0.75 after one missed match, 0.5 after two or three, 0.25 after four or more), and in his second, 60% of that gap has closed (`second_match_recovery`).
+
+When FPL gives a return date or a chance of playing, the model works out how likely each gameweek is to be his first or second match back and applies the discount in proportion.
+
+#### Fixture congestion
+
+With fewer than four days since his team's previous match, regulars started 84% of matches this season, against about 90% with a normal week's rest. Squad players started slightly more (25% against 22%). So for a congested fixture, everyone's chance of starting moves 13% of the way towards 45% (`congestion_shift`, `congestion_target`). A 95% regular becomes 89%; a 10% squad player becomes 15%. This matters most over Christmas and New Year, when matches come every three days.
+
+#### Next man up
+
+A team starts about as many players in each position as it has recently: one goalkeeper, about four defenders, and so on (`starters_per_match`). When a regular is injured, suspended or being eased back, his expected starts would otherwise vanish. Instead, the position's shortfall goes to his fit teammates in that position, mostly to whoever already gets minutes (weighted by their starts and substitute appearances and their room below the cap). When a first-choice goalkeeper is out, his backup is now projected to start rather than left at the ~0% his own record says. Squad players whose teammate in the same position was absent started 20% of the time this season, against 14% otherwise.
+
+#### Availability
+
+FPL's availability flags give the chance he's available:
 
 | Status | Effect |
 |---|---|
 | Left the club or ineligible (u, n) | 0 for every fixture |
 | Flagged (d, i, s), next gameweek | FPL's chance-of-playing % (no % given = 50%) |
-| Flagged, later gameweeks | 0 until a return date in the news ("Expected back 18 Oct", "Suspended until 4 Nov"); with no date, the gap closes by half each gameweek |
+| Flagged, later gameweeks | 0 until a return date in the news ("Expected back 18 Oct", "Suspended until 4 Nov"); with no date, he's back for each match with the rate for how long he has been out (below) |
+
+**How quickly absences end.** From this season's team sheets, a regular who has missed one match is back for the next 44% of the time; after two to five, about 30%; after six, 15%; after seven or more, under 10%. So an injury with no return date clears quickly if it's a fresh knock and slowly if he's been out for months (`return_rate_by_absence`). A flat "the gap halves every week" rule had a player out since August back within a fortnight.
+
+His chance of starting each fixture is then **available × starts-when-available** (after the return, congestion and next-man-up adjustments). Expected minutes = P(start) × minutes when starting + P(sub) × minutes from the bench.
+
+#### How the dashboard shows it
+
+Expected minutes are an average of two very different outcomes: a regular who should start three of the next five and play 90 in each has 54 expected minutes, which reads as "plays about half a game". So the dashboard shows the two numbers it's made of: his **chance of starting** next gameweek, **expected starts** over the next five, and **minutes when he starts**.
+
+#### How much better it is
+
+Backtest of the start predictions, gameweeks 4–15:
+
+| | Fit players (named in the squad): Brier / log loss | All players: Brier / log loss | Minutes RMSE (all) |
+|---|---|---|---|
+| Before (selection record only, steep decay) | 0.1353 / 0.477 | 0.1453 / 0.511 | 28.1 |
+| **Now** | **0.1291 / 0.437** | **0.1389 / 0.465** | **27.5** |
+
+The first column is the fair comparison for live use: FPL's flags tell the model who's injured, so what remains is predicting who starts among the fit. The backtest has no historical flags; there, a player out of the squad for his team's last match is treated as back for each next match with the return rates above.
 
 ### 4. Penalties
 
@@ -121,12 +175,21 @@ Bonus points go to the three highest Bonus Points System (BPS) scores in each ma
 3. **Scenarios, not averages.** Bonus is a threshold (almost nothing below ~25 BPS, about one point near 29, nearly three from ~45), so the average BPS isn't enough. The model works through the likely outcomes: 0–3 goals, 0–2 assists, a clean sheet or not, and a spread of good and bad base-BPS days (standard deviation learned from the data, about 5). Each outcome's BPS is converted to expected bonus with a **BPS → bonus curve learned from this season's matches**, forced to be non-decreasing, with a sensible default before there's enough data.
 4. **Zero-sum.** Each match hands out about 6.3 bonus points (3+2+1, plus ties). Each fixture's projected bonus is scaled so its players share that total. The scenarios decide *who* is likely to get it; the known total fixes *how much* there is.
 
+### Goals and assists from xG and xA
+
+xG and xA are Opta's measures. FPL's goals and assists aren't the same thing:
+
+- **FPL gives about 1.4 assists per xA**, and forwards over 2 per xA: 2.3 last season, 2.8 this. A shot that's saved and turned in, a deflection, a rebound and a penalty won can all earn an assist, and none of them is in xA. Counting assists at one per xA under-predicted forwards' assist points by more than half and midfielders' by a quarter.
+- **Defenders score fewer goals per xG**: 0.77 last season, 0.87 the season before and 0.65 so far this season, against about 1.0 for midfielders and forwards.
+
+So each position gets its own goals per xG and FPL assists per xA: last season's rate (by players' current positions), updated with this season's using 150 xG / 50 xA of weight. At gameweek 16 that's goals per xG of 0.81 (DEF), 0.95 (MID), 0.95 (FWD), and assists per xA of 1.24 (DEF), 1.30 (MID), 2.04 (FWD). Team-level expected goals (for clean sheets) still use the league-wide goals per xG.
+
 ### Putting a fixture together
 
 For a player in one fixture (`xmins` = expected minutes):
 
 - **Opponent context.** Attacking context = opponent's defence × venue factor. Defensive context = opponent's attack ÷ venue factor.
-- **Goals / assists:** open-play xG per 90 × xmins/90 × attacking context, times the position's goal points (GK 10, DEF 6, MID 5, FWD 4). Assists are the same with xA, at 3 points each.
+- **Goals / assists:** open-play xG per 90 × xmins/90 × attacking context × goals per xG for his position, times the position's goal points (GK 10, DEF 6, MID 5, FWD 4). Assists are the same with xA × FPL assists per xA for his position, at 3 points each (see [Goals and assists from xG and xA](#goals-and-assists-from-xg-and-xa)).
 - **Penalties:** expected penalties taken (see above) × (78% × goal points − 22% × 2).
 - **Expected goals conceded:** league average × opponent attack × own defence × venue, plus the opponent's expected penalty xG. This is then scaled by how many goals xG has actually turned into this season, shrunk towards 1:1 by 150 xG's worth of prior (0.94 as of gameweek 6). Player expected goals get the same scaling.
 - **Clean sheet:** P(60+ minutes) × P(team concedes 0). Goals conceded follow a **negative binomial**, not a Poisson (`goals_dispersion = 6`): P(0) = (1 + expected conceded ÷ 6)^−6. The expected goals for a match are only an estimate, and that uncertainty makes 0-0s more likely than a plain Poisson with the same average says. Checked against gameweeks 2–5: the plain Poisson predicted clean sheets in 22% of team-matches when 30% happened; with this change it predicts 26%, and the backtest's error on points (RMSE) improves.
@@ -159,7 +222,18 @@ The catch is that a player's stars can move slightly from week to week even if h
 
 [`projections/backtest.py`](../projections/backtest.py) replays the season. For each finished gameweek *T* it fits the model on gameweeks before *T* only, predicts *T*, and compares with what happened. There are two simple baselines, points per team match over the last four gameweeks ("form") and over the season. Players are included if they played in *T* or in either of the two gameweeks before it.
 
-Results for 2026-27 gameweeks 2–5 (1,504 player-gameweeks):
+**Results to gameweek 15** (gameweeks 2–15, 5,283 player-gameweeks), before and after the December changes (team sheets in the minutes model, congestion, next man up, goals and assists by position):
+
+| Method | MAE | RMSE | Rank correlation | Avg. points of top 20 picks | Bias |
+|---|---|---|---|---|---|
+| **Projection model, now** | 1.951 | **2.735** | **0.428** | 4.84 | **+0.02** |
+| Projection model, before | **1.929** | 2.745 | 0.417 | **4.94** | −0.08 |
+| Season points per match | 2.064 | 3.005 | 0.357 | 3.90 | −0.09 |
+| Form (last 4 GWs) | 2.125 | 3.087 | 0.342 | 3.87 | −0.04 |
+
+Points in a single gameweek are mostly noise, so these headline numbers move only a little; differences in RMSE this size are within a standard error. The changes were tested on what each part predicts instead, which is far less noisy: who starts, minutes, and each scoring category against its own outcome (see [Minutes](#3-minutes-and-availability) and [Goals and assists](#goals-and-assists-from-xg-and-xa)). The model is no longer biased low, ranks players better, and its category totals now match what happened by position. MAE rises because it rewards predicting the typical (often low) score rather than the average. The top-20 figure fell by 0.10 points, within its standard error of about 0.1; the top 50 and top 100 rose slightly.
+
+Earlier results, results for 2026-27 gameweeks 2–5 (1,504 player-gameweeks):
 
 | Method | MAE | RMSE | Rank correlation | Avg. points of top 20 picks | Bias |
 |---|---|---|---|---|---|
@@ -206,4 +280,4 @@ Prices were the big step. History adds a little more, and how heavily it's weigh
 - **Other set pieces.** Corner and free-kick takers aren't modelled separately. Their extra chances come from a stable role, so they are already reflected in their xA and xG.
 - **Penalty saves** aren't modelled for goalkeepers.
 - **Bonus** treats goals, assists and clean sheets as independent within a match, and it doesn't model how other players' BPS in the same match moves the threshold beyond scaling each match to its usual total.
-- **Minutes** are learned from recent selections only, so a player returning from injury is under-projected for a week or two.
+- **Minutes.** FPL's injury flags aren't stored historically, so the backtest can't measure how well they're used; the team sheets stand in for them there. Snapshotting the flags each day would allow it. European and cup fixtures aren't in the data, so congestion only counts Premier League matches.

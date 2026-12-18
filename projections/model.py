@@ -96,7 +96,13 @@ class ModelConfig:
     # Recency: weight = decay ** gameweeks_ago.
     form_decay: float = 0.90  # player per-90 rates
     team_decay: float = 0.93  # team ratings (change more slowly)
-    minutes_decay: float = 0.60  # team selection (last game matters most)
+    # Team selection: the chance of starting blends a short memory (recent
+    # rotation; the last game matters most) with a long one (his standing
+    # over the season), so one rested game doesn't wipe out months as a
+    # regular, but a genuine change of role still shows within weeks.
+    minutes_decay: float = 0.50
+    minutes_long_decay: float = 0.90
+    minutes_long_weight: float = 0.40
 
     # Shrinkage: evidence is blended with this much "average" data.
     team_prior_matches: float = 4.0
@@ -120,9 +126,46 @@ class ModelConfig:
     # ban followed by a genuine benching is mostly still seen.
     red_card_ban_matches: int = 3
 
-    # Availability: a flagged player's chance of playing recovers by this
-    # share of the remaining gap per gameweek when FPL gives no return date.
-    recovery_per_gameweek: float = 0.5
+    # Team sheets (who started, who was on the bench, who wasn't in the
+    # squad). A player missing from the matchday squad wasn't dropped if he
+    # had been a regular: once his recency-weighted share of starts among
+    # the matches he was named for reaches squad_established_share, games
+    # he misses while out of the squad count as absences (injured, ill,
+    # suspended), like red-card bans, not as selection decisions.
+    use_squads: bool = True
+    squad_established_share: float = 0.5
+    # First match back after such an absence: his usual chance of starting
+    # times this, by how many of his team's matches he missed in a row
+    # (1, 2, 3, 4+). Players coming back are often eased in from the bench.
+    # In the second match back the gap closes by second_match_recovery.
+    return_start_factor: tuple[float, ...] = (0.75, 0.5, 0.5, 0.25)
+    second_match_recovery: float = 0.6
+    # How quickly absences end: the chance a player who has missed L of his
+    # team's matches in a row is back for the next one, for L = 0, 1, 2, ...
+    # (the last value carries on). From the season's team sheets: a knock
+    # often clears within a week, a long injury rarely ends in any given
+    # week. Used for FPL flags without a return date, and in the backtest
+    # (no flags) for a player out of the squad for his team's last match.
+    return_rate_by_absence: tuple[float, ...] = (0.5, 0.45, 0.3, 0.3, 0.3, 0.3, 0.15, 0.07)
+
+    # Fixture congestion. With fewer than congestion_rest_days since his
+    # team's previous match, rotation goes up: each player's chance of
+    # starting moves congestion_shift of the way towards congestion_target
+    # (regulars start a little less often, squad players a little more).
+    congestion_rest_days: float = 4.0
+    congestion_shift: float = 0.13
+    congestion_target: float = 0.45
+
+    # Next man up. A team starts about as many players in each position as
+    # it has recently (one goalkeeper, about four defenders, ...). When the
+    # expected starters in a position fall short of that -- a regular is
+    # injured, suspended or being eased back -- the shortfall goes to his
+    # available teammates in that position, mostly to those already getting
+    # minutes. Recent line-ups are weighted by this decay per gameweek.
+    use_next_man_up: bool = True
+    starters_decay: float = 0.80
+
+    # Availability: a flagged player with no chance of playing given.
     flagged_default_chance: float = 0.5
 
     # Bonus: the BPS -> expected bonus curve is learned from this season's
@@ -152,6 +195,14 @@ class ModelConfig:
     # 1:1 with this much xG's worth of prior (a few hundred shots).
     goals_dispersion: float = 6.0
     goals_per_xg_prior: float = 150.0
+    # FPL counts more assists than xA predicts (about 1.4 per xA, and over
+    # 2 for forwards: rebounds, deflections and penalties won all count), and
+    # defenders score fewer goals per xG than attackers. Player xG and xA are
+    # scaled by goals per xG and FPL assists per xA for their position, from
+    # last season and this one, shrunk by this much xA (xG uses
+    # goals_per_xg_prior).
+    assists_per_xa_prior: float = 50.0
+    use_position_conversion: bool = True
 
     # Defensive contribution. Some opponents give away more defensive actions
     # than others; each team gets a multiplier for how many defensive actions
@@ -222,6 +273,11 @@ class ModelInputs:
     history:   previous Premier League seasons (analytics.player_past_seasons,
                ps_* columns) -- or None, in which case priors come from
                prices only.
+    squads:    p_id, gw_id, matches_in_squad, matches_started from the team
+               sheets (analytics.player_matchday_squads) -- or None, in which
+               case every game without minutes counts as not being picked.
+
+    fixtures may also have f_kickoff_time, for fixture congestion.
     """
 
     players: pd.DataFrame
@@ -230,6 +286,7 @@ class ModelInputs:
     stats: pd.DataFrame
     penalties: pd.DataFrame | None = None
     history: pd.DataFrame | None = None
+    squads: pd.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -874,33 +931,101 @@ def suspension_absences(grid: pd.DataFrame, ban_matches: int) -> pd.Series:
     return absent
 
 
+def squad_absences(grid: pd.DataFrame, squads: pd.DataFrame | None, cfg: ModelConfig) -> pd.Series:
+    """Which rows of ``grid`` (one per player per team gameweek, with p_id,
+    p_team, gw, pg_minutes) are games a regular missed while out of his
+    team's matchday squad: injured, ill or suspended rather than dropped.
+
+    A row is such an absence when the team sheets for that team-gameweek
+    are loaded, the player wasn't named in them and didn't play, and he was
+    established by then: his share of starts among the matches he had been
+    named for, weighted towards recent ones, was at least
+    ``squad_established_share`` (or he hadn't been named yet, so there's no
+    evidence either way). A squad player left out isn't established, so his
+    absence still counts as not being picked.
+    """
+    absent = pd.Series(False, index=grid.index)
+    if squads is None or squads.empty or not cfg.use_squads:
+        return absent
+    named = squads.set_index(["p_id", "gw_id"])["matches_in_squad"]
+    started = squads.set_index(["p_id", "gw_id"])["matches_started"]
+    key = pd.MultiIndex.from_arrays([grid["p_id"], grid["gw"]])
+    in_squad = pd.Series(named.reindex(key).fillna(0).to_numpy(), index=grid.index)
+    starts = pd.Series(started.reindex(key).fillna(0).to_numpy(), index=grid.index)
+    # A team-gameweek is covered when any of its players is in the sheets.
+    team_of = grid.set_index("p_id")["p_team"].groupby(level=0).first()
+    covered_keys = set(zip(squads["p_id"].map(team_of), squads["gw_id"], strict=True))
+    covered = pd.Series([k in covered_keys for k in zip(grid["p_team"], grid["gw"], strict=True)], index=grid.index)
+    candidate = covered & (in_squad == 0) & (grid["pg_minutes"] == 0)
+    if not candidate.any():
+        return absent
+
+    rows = grid.assign(in_squad=in_squad, starts=starts, candidate=candidate)
+    rows = rows[rows["p_id"].isin(rows.loc[candidate, "p_id"].unique())].sort_values(["p_id", "gw"])
+    for _, player in rows.groupby("p_id"):
+        started_w = named_w = 0.0
+        for index, row in player.iterrows():
+            if row["candidate"]:
+                absent[index] = named_w == 0 or started_w / named_w >= cfg.squad_established_share
+            elif row["in_squad"] > 0:
+                started_w = 0.8 * started_w + min(row["starts"], row["in_squad"]) / row["in_squad"]
+                named_w = 0.8 * named_w + 1.0
+    return absent
+
+
 def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.DataFrame:
     """Per player: P(start), P(sub appearance), minutes when starting / from
-    the bench, and P(60+ minutes | start), from his team's recent matches.
+    the bench, and P(60+ minutes | start), from his team's recent matches --
+    all *when he's available*; FPL's flags (see ``availability``) say how
+    likely that is.
 
     Only gameweeks since he arrived count. FPL's live data only lists
     players who were in the game at the time, so a player with no row for a
     gameweek hadn't joined yet. And a player added mid-season (a new
     signing) is judged from his debut: gameweeks before it, while he was
     registering or getting fit, say nothing about whether he's first choice.
+
     For players in the game from the start, a gameweek without minutes is an
     unused squad place -- except while serving a red-card ban (see
-    ``suspension_absences``), which says nothing about whether he's first
-    choice. The game he was sent off in still counts as a start, but its
-    minutes don't count towards how long his starts last.
+    ``suspension_absences``) or, when team sheets are loaded, while a
+    regular was out of the squad altogether (``squad_absences``): neither
+    says anything about whether he's first choice. The game he was sent off
+    in still counts as a start, but its minutes don't count towards how long
+    his starts last.
+
+    Also returned: ``absent_run``, how many of his team's most recent
+    matches he has missed in a row through such an absence (0 if he played
+    or was named in the last one).
     """
     sides = _team_fixtures(inputs.fixtures)
     team_gws = sides[sides["gw"] < as_of_gw].groupby(["team_id", "gw"]).size().rename("n_matches").reset_index()
     columns = ["pg_id", "pg_gameweek", "pg_minutes", "pg_starts"]
     history = _history(inputs, as_of_gw)
     history = history[columns + (["pg_red_cards"] if "pg_red_cards" in history else [])]
+    squads = inputs.squads
+    if squads is not None:
+        squads = squads[squads["gw_id"] < as_of_gw]
 
     grid = inputs.players[["p_id", "p_team"]].merge(team_gws, left_on="p_team", right_on="team_id")
     grid = grid.merge(history, left_on=["p_id", "gw"], right_on=["pg_id", "pg_gameweek"], how="left")
     grid = grid[grid["gw"] >= grid["p_id"].map(_counting_from(history)).fillna(np.inf)]
     grid = grid.assign(pg_red_cards=grid.get("pg_red_cards", 0.0))
     grid[["pg_minutes", "pg_starts", "pg_red_cards"]] = grid[["pg_minutes", "pg_starts", "pg_red_cards"]].fillna(0.0)
-    grid = grid[~suspension_absences(grid, cfg.red_card_ban_matches)]
+    banned = suspension_absences(grid, cfg.red_card_ban_matches)
+    out_of_squad = squad_absences(grid, squads, cfg) & ~banned
+
+    # His current run of absences (bans don't break or extend it).
+    grid = grid.assign(out_of_squad=out_of_squad, banned=banned).sort_values(["p_id", "gw"])
+    absent_run = {}
+    for p_id, player in grid.groupby("p_id"):
+        run = 0
+        for missing, banned_row, n in zip(player["out_of_squad"], player["banned"], player["n_matches"], strict=True):
+            if banned_row:
+                continue
+            run = run + n if missing else 0
+        absent_run[p_id] = run
+
+    grid = grid[~(grid["out_of_squad"] | grid["banned"])]
     if cfg.fit_players:
         # A player assumed fit: the games he's missed since his last
         # appearance were absences, not selection decisions.
@@ -942,15 +1067,119 @@ def minutes_model(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.Da
     out = pd.DataFrame(index=inputs.players["p_id"])
     out = out.join(s, how="left").fillna(0.0)
     matches = out["w_matches"].replace(0, np.nan)
-    out["p_start"] = (out["w_starts"] / matches).fillna(0.0).clip(upper=cfg.start_prob_cap)
-    out["p_sub"] = (out["w_subs"] / matches).fillna(0.0).clip(upper=1.0 - out["p_start"])
+    long_w = cfg.minutes_long_decay ** (as_of_gw - 1 - grid["gw"])
+    long = (
+        pd.DataFrame(
+            {"m": long_w * grid["n_matches"], "s": long_w * starts, "b": long_w * sub_only, "p_id": grid["p_id"]}
+        )
+        .groupby("p_id")[["m", "s", "b"]]
+        .sum()
+        .reindex(out.index)
+    )
+    long_matches = long["m"].replace(0, np.nan)
+    blend = cfg.minutes_long_weight
+    p_start = (1 - blend) * out["w_starts"] / matches + blend * long["s"] / long_matches
+    p_sub = (1 - blend) * out["w_subs"] / matches + blend * long["b"] / long_matches
+    out["p_start"] = p_start.fillna(0.0).clip(upper=cfg.start_prob_cap)
+    out["p_sub"] = p_sub.fillna(0.0).clip(upper=1.0 - out["p_start"])
     timed_starts = out["w_timed_starts"].replace(0, np.nan)
     out["minutes_if_start"] = (out["w_start_minutes"] / timed_starts).fillna(cfg.default_minutes_if_start)
     out["minutes_if_sub"] = (out["w_sub_minutes"] / out["w_timed_subs"].replace(0, np.nan)).fillna(
         cfg.default_minutes_if_sub
     )
     out["p60_if_start"] = (out["w_starts_60"] / timed_starts).fillna(cfg.default_p60_given_start)
-    return out[["p_start", "p_sub", "minutes_if_start", "minutes_if_sub", "p60_if_start"]].reset_index()
+    out["absent_run"] = pd.Series(absent_run).reindex(out.index).fillna(0).astype(int)
+    if cfg.fit_players:
+        out.loc[out.index.isin(cfg.fit_players), "absent_run"] = 0
+    return out[
+        ["p_start", "p_sub", "minutes_if_start", "minutes_if_sub", "p60_if_start", "absent_run"]
+    ].reset_index()
+
+
+def return_factor(
+    absent_run: pd.Series, available: pd.Series, previous: pd.Series, before_previous: pd.Series, cfg: ModelConfig
+) -> pd.Series:
+    """Multiplier on a returning player's chance of starting in one
+    gameweek, given the chance he's available by then (``available``) and by
+    the two gameweeks before (``previous``, ``before_previous``; 0 before
+    the first). If this is his first match back he's often eased in from the
+    bench (``return_start_factor``, by how many matches he missed); in his
+    second, about ``second_match_recovery`` of that gap has closed."""
+    factors = np.asarray(cfg.return_start_factor, dtype=float)
+    first = pd.Series(factors[np.clip(absent_run.to_numpy(), 1, len(factors)) - 1], index=absent_run.index)
+    second = 1.0 - (1.0 - first) * (1.0 - cfg.second_match_recovery)
+    safe = available.where(available > 0)
+    p_first = ((available - previous) / safe).clip(0.0, 1.0).fillna(0.0)
+    p_second = ((previous - before_previous) / safe).clip(0.0, 1.0).fillna(0.0)
+    factor = p_first * first + p_second * second + (1.0 - p_first - p_second).clip(lower=0.0)
+    return factor.where(absent_run > 0, 1.0)
+
+
+def starters_per_match(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> pd.DataFrame:
+    """How many players each team starts per match in each position
+    (team_id, p_position, starters), from recent gameweeks before
+    ``as_of_gw`` weighted by ``starters_decay``."""
+    history = _history(inputs, as_of_gw)
+    rows = history.merge(inputs.players[["p_id", "p_team", "p_position"]], left_on="pg_id", right_on="p_id")
+    started = rows.groupby(["p_team", "p_position", "pg_gameweek"])["pg_starts"].sum().rename("starts").reset_index()
+    sides = _team_fixtures(inputs.fixtures)
+    matches = sides[sides["gw"] < as_of_gw].groupby(["team_id", "gw"]).size().rename("n_matches").reset_index()
+    grid = matches.merge(pd.DataFrame({"p_position": list(POSITIONS)}), how="cross")
+    grid = grid.merge(
+        started, left_on=["team_id", "p_position", "gw"], right_on=["p_team", "p_position", "pg_gameweek"], how="left"
+    )
+    grid["starts"] = grid["starts"].fillna(0.0)
+    grid["w"] = cfg.starters_decay ** (as_of_gw - 1 - grid["gw"])
+    sums = (
+        grid.assign(ws=grid["w"] * grid["starts"], wm=grid["w"] * grid["n_matches"])
+        .groupby(["team_id", "p_position"])[["ws", "wm"]]
+        .sum()
+    )
+    out = (sums["ws"] / sums["wm"].replace(0, np.nan)).rename("starters").reset_index()
+    return out.dropna()
+
+
+def next_man_up(f: pd.DataFrame, starters: pd.DataFrame, cfg: ModelConfig) -> pd.Series:
+    """Each player's chance of starting a fixture once his position's
+    shortfall is shared out (see ``use_next_man_up``).
+
+    ``f`` has one row per player-fixture with f_id, team_id, p_position,
+    p_start (final: after availability), p_sub and availability. A player's
+    share is weighted by how available he is, how much room he has below
+    the cap, and how involved he already is (starts and sub appearances),
+    so the understudy who comes on most gets most of it.
+    """
+    if starters.empty:
+        return f["p_start"]
+    keys = ["f_id", "team_id", "p_position"]
+    expected = f.groupby(keys)["p_start"].transform("sum")
+    target = f[["team_id", "p_position"]].merge(starters, on=["team_id", "p_position"], how="left")["starters"]
+    shortfall = (target.to_numpy() - expected).clip(lower=0.0).fillna(0.0)
+    ceiling = f["availability"] * cfg.start_prob_cap
+    room = (ceiling - f["p_start"]).clip(lower=0.0)
+    weight = room * (f["p_start"] + f["p_sub"] + 0.02)
+    share = weight / weight.groupby([f[k] for k in keys]).transform("sum").replace(0, np.nan)
+    return (f["p_start"] + (shortfall * share).fillna(0.0)).clip(
+        upper=ceiling.where(ceiling > f["p_start"], f["p_start"])
+    )
+
+
+def rest_days(fixtures: pd.DataFrame) -> pd.DataFrame:
+    """Days each team had to rest before each fixture (f_id, team_id,
+    rest_days; NaN for its first or when kickoff times are missing)."""
+    if "f_kickoff_time" not in fixtures.columns:
+        return pd.DataFrame(columns=["f_id", "team_id", "rest_days"])
+    kick = fixtures.assign(kickoff=pd.to_datetime(fixtures["f_kickoff_time"], utc=True, errors="coerce"))
+    sides = pd.concat(
+        [
+            kick[["f_id", "kickoff"]].assign(team_id=kick["f_home_team"]),
+            kick[["f_id", "kickoff"]].assign(team_id=kick["f_away_team"]),
+        ],
+        ignore_index=True,
+    ).dropna(subset=["kickoff"])
+    sides = sides.sort_values(["team_id", "kickoff"])
+    sides["rest_days"] = sides.groupby("team_id")["kickoff"].diff().dt.total_seconds() / 86400.0
+    return sides[["f_id", "team_id", "rest_days"]]
 
 
 _RETURN_DATE = re.compile(r"(?:expected back|until)\s+(\d{1,2})\s+([A-Za-z]{3})", re.IGNORECASE)
@@ -974,7 +1203,22 @@ def parse_return_date(news: str | None, reference: date) -> date | None:
     return parsed
 
 
-def availability(players: pd.DataFrame, horizon: pd.DataFrame, cfg: ModelConfig) -> pd.DataFrame:
+def still_out(run, steps, cfg: ModelConfig, first: int = 1) -> np.ndarray:
+    """The chance a player who has missed ``run`` matches in a row is still
+    out ``steps`` matches later: the product of (1 - return rate) for each
+    match from ``run + first`` on (see ``return_rate_by_absence``)."""
+    rates = np.asarray(cfg.return_rate_by_absence, dtype=float)
+    run, steps = np.asarray(run, dtype=int), np.asarray(steps, dtype=int)
+    out = np.ones(len(run))
+    for k in range(first, int(steps.max(initial=0)) + 1):
+        due = steps >= k
+        out[due] *= 1.0 - rates[np.minimum(run[due] + k, len(rates) - 1)]
+    return out
+
+
+def availability(
+    players: pd.DataFrame, horizon: pd.DataFrame, cfg: ModelConfig, absent_run: pd.Series | None = None
+) -> pd.DataFrame:
     """Chance each player is available in each horizon gameweek.
 
     ``horizon`` has gw, gw_index (0 = next) and deadline. FPL statuses: a =
@@ -983,8 +1227,10 @@ def availability(players: pd.DataFrame, horizon: pd.DataFrame, cfg: ModelConfig)
 
     * Next gameweek: FPL's own chance-of-playing percentage.
     * Later gameweeks: unavailable until a return date given in the news;
-      without one, the chance recovers by ``recovery_per_gameweek`` of the
-      remaining gap each week.
+      without one, he's back for each match with the rate for how long he
+      has been out (``return_rate_by_absence``; ``absent_run`` by p_id, the
+      matches he has already missed): a fresh knock clears fast, a long
+      injury slowly.
     """
     grid = players[["p_id", "p_status", "p_chance_of_playing", "p_news"]].merge(horizon, how="cross")
     if not cfg.use_availability or grid.empty:
@@ -999,7 +1245,8 @@ def availability(players: pd.DataFrame, horizon: pd.DataFrame, cfg: ModelConfig)
     return_date = pd.to_datetime(grid["p_id"].map(returns), utc=True)
     deadline = pd.to_datetime(grid["deadline"], utc=True)
 
-    recovered = 1.0 - (1.0 - chance) * cfg.recovery_per_gameweek ** grid["gw_index"]
+    run = grid["p_id"].map(absent_run).fillna(0) if absent_run is not None else pd.Series(0, index=grid.index)
+    recovered = 1.0 - (1.0 - chance) * still_out(run, grid["gw_index"], cfg)
     flagged = np.where(
         grid["gw_index"] == 0,
         chance,
@@ -1037,6 +1284,49 @@ def goals_per_xg(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> float:
     goals, xg = float(history["pg_goals"].sum()), float(history["pg_xg"].sum())
     prior = cfg.goals_per_xg_prior
     return (goals + prior) / (xg + prior)
+
+
+def position_conversion(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig) -> tuple[pd.Series, pd.Series]:
+    """Goals per xG and FPL assists per xA for each position (indexed 1-4).
+
+    Over a season goals track xG closely for midfielders and forwards, but
+    defenders (mostly set-piece headers) score about 0.8 per xG. And FPL
+    awards more assists than xA predicts -- about 1.4 per xA overall and over
+    2 for forwards -- because rebounds, deflected shots, penalties won and
+    shots that are saved and turned in all count. Each rate is last season's
+    (by players' current positions; 1:1 for goals and the league-wide rate
+    for assists when there's no history), updated with this season's by
+    ``goals_per_xg_prior`` xG / ``assists_per_xa_prior`` xA of weight.
+    Ones when ``use_position_conversion`` is off.
+    """
+    ones = pd.Series(1.0, index=list(POSITIONS))
+    if not cfg.use_position_conversion:
+        return ones, ones.copy()
+    position = inputs.players.set_index("p_id")["p_position"]
+    now = _history(inputs, as_of_gw)
+    now = now.assign(pos=now["pg_id"].map(position))
+    totals = now.groupby("pos")[["pg_goals", "pg_xg", "pg_assists", "pg_xa"]].sum()
+    totals.columns = ["goals", "xg", "assists", "xa"]
+    totals = totals.reindex(list(POSITIONS)).fillna(0.0)
+
+    past = pd.DataFrame(0.0, index=list(POSITIONS), columns=["goals", "xg", "assists", "xa"])
+    history = inputs.history
+    if cfg.use_history and history is not None and not history.empty:
+        last = history[history["ps_seasons_ago"] == 1]
+        last = last.assign(pos=last["p_id"].map(position)).dropna(subset=["pos"])
+        numbers = last[["ps_goals", "ps_xg", "ps_assists", "ps_xa"]].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        numbers.columns = ["goals", "xg", "assists", "xa"]
+        past = numbers.groupby(last["pos"].astype(int)).sum().reindex(list(POSITIONS)).fillna(0.0)
+
+    g_prior, a_prior = cfg.goals_per_xg_prior, cfg.assists_per_xa_prior
+    goals_prior = (past["goals"] + g_prior) / (past["xg"] + g_prior)
+    league_assists = (past["assists"].sum() + totals["assists"].sum() + a_prior) / (
+        past["xa"].sum() + totals["xa"].sum() + a_prior
+    )
+    assists_prior = (past["assists"] + a_prior * league_assists) / (past["xa"] + a_prior)
+    goals = (totals["goals"] + g_prior * goals_prior) / (totals["xg"] + g_prior)
+    assists = (totals["assists"] + a_prior * assists_prior) / (totals["xa"] + a_prior)
+    return goals, assists
 
 
 def open_play_inputs(inputs: ModelInputs, cfg: ModelConfig) -> ModelInputs:
@@ -1093,6 +1383,7 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
     earlier gameweeks."""
     cfg = cfg or ModelConfig()
     goal_rate = goals_per_xg(inputs, as_of_gw, cfg)  # before penalties come out of xG
+    goals_conversion, assists_conversion = position_conversion(inputs, as_of_gw, cfg)
     model_penalties = cfg.use_penalties and inputs.penalties is not None
     if model_penalties:
         inputs = open_play_inputs(inputs, cfg)
@@ -1119,7 +1410,7 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
             "deadline": horizon["gw_deadline_time"].values,
         }
     )
-    avail = availability(players, horizon, cfg)
+    avail = availability(players, horizon, cfg, absent_run=minutes.set_index("p_id")["absent_run"])
 
     sides = _team_fixtures(inputs.fixtures)
     sides = sides[sides["gw"].isin(horizon["gw"])]
@@ -1164,12 +1455,53 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
         .merge(avail, on=["p_id", "gw"], how="left")
     )
     f["availability"] = f["availability"].fillna(1.0)
-    f["xg_p90"] = f["xg_p90"] * goal_rate  # expected goals, not xG
     pos = f["p_position"].astype(int)
+    if cfg.use_position_conversion:
+        # Expected goals and FPL assists, not xG and xA (see position_conversion).
+        f["xg_p90"] = f["xg_p90"] * pos.map(goals_conversion).fillna(1.0)
+        f["xa_p90"] = f["xa_p90"] * pos.map(assists_conversion).fillna(1.0)
+    else:
+        f["xg_p90"] = f["xg_p90"] * goal_rate  # expected goals, not xG
+
+    # Without FPL's flags, a player out of the squad for his team's last
+    # match(es) may still be out: he's back for each match with the rate for
+    # how long he has been out.
+    absent = f["absent_run"].fillna(0).astype(int)
+    if not cfg.use_availability:
+        gw_index = f["gw"].map(dict(zip(horizon["gw"], horizon["gw_index"], strict=True))).astype(int)
+        back = 1.0 - still_out(absent, gw_index, cfg, first=0)
+        f["availability"] = np.where(absent > 0, back, f["availability"])
+
+    # First and second matches back after an absence, from how likely he is
+    # to be available by this gameweek and by the two before.
+    by_gw = f[["p_id", "gw", "availability"]].drop_duplicates(["p_id", "gw"]).sort_values(["p_id", "gw"])
+    by_gw["previous"] = by_gw.groupby("p_id")["availability"].shift(1, fill_value=0.0)
+    by_gw["before_previous"] = by_gw.groupby("p_id")["availability"].shift(2, fill_value=0.0)
+    # Taken to be cumulative: once back, he stays back.
+    by_gw["available_by"] = by_gw.groupby("p_id")["availability"].cummax()
+    by_gw["previous"] = by_gw.groupby("p_id")["previous"].cummax()
+    by_gw["before_previous"] = by_gw.groupby("p_id")["before_previous"].cummax()
+    f = f.merge(by_gw.drop(columns="availability"), on=["p_id", "gw"], how="left")
+    f["return_factor"] = return_factor(absent, f["available_by"], f["previous"], f["before_previous"], cfg)
+
+    # Fixture congestion: little rest moves everyone's chance of starting
+    # towards a coin flip.
+    rest = rest_days(inputs.fixtures)
+    f = f.merge(rest, on=["f_id", "team_id"], how="left")
+    congested = f["rest_days"] < cfg.congestion_rest_days
+    f["p_start"] = np.where(
+        congested, f["p_start"] - cfg.congestion_shift * (f["p_start"] - cfg.congestion_target), f["p_start"]
+    )
+    f["p_start"] = f["p_start"] * f["return_factor"]
 
     p_start = f["p_start"] * f["availability"]
     p_sub = f["p_sub"] * f["availability"]
     f["p_start"], f["p_sub"] = p_start, p_sub
+    if cfg.use_next_man_up:
+        f["p_start"] = next_man_up(f, starters_per_match(inputs, as_of_gw, cfg), cfg)
+        # A start replaces a sub appearance, not adds to it.
+        f["p_sub"] = np.minimum(f["p_sub"], (f["availability"] - f["p_start"]).clip(lower=0.0))
+        p_start, p_sub = f["p_start"], f["p_sub"]
     f["xmins"] = p_start * f["minutes_if_start"] + p_sub * f["minutes_if_sub"]
     f["p_appear"] = p_start + p_sub
     f["p_60"] = p_start * f["p60_if_start"]
@@ -1215,7 +1547,7 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
 
     fixture_columns = [
         "p_id", "f_id", "gw", "team_id", "opponent_id", "is_home", "availability", "p_start", "p_sub",
-        "p_appear", "p_60", "xmins", "xg", "xa", "xpens", "team_xg", "opp_xg", "cs_prob", *POINT_COMPONENTS, "xpts",
+        "p_appear", "p_60", "xmins", "minutes_if_start", "xg", "xa", "xpens", "team_xg", "opp_xg", "cs_prob", *POINT_COMPONENTS, "xpts",
     ]  # fmt: skip
     fixtures_out = f[fixture_columns].sort_values(["p_id", "gw", "f_id"]).reset_index(drop=True)
 
@@ -1242,7 +1574,7 @@ def summarise(
     n_gws = max(len(horizon), 1)
     next_gw = int(horizon["gw"].iloc[0]) if len(horizon) else None
 
-    totals = fixtures.groupby("p_id")[[*POINT_COMPONENTS, "xpts", "xg", "xa", "xpens", "xmins"]].sum()
+    totals = fixtures.groupby("p_id")[[*POINT_COMPONENTS, "xpts", "xg", "xa", "xpens", "xmins", "p_start"]].sum()
     totals = totals.rename(
         columns={
             "xpts": "xpts_horizon",
@@ -1250,6 +1582,7 @@ def summarise(
             "xa": "xa_horizon",
             "xpens": "xpens_horizon",
             "xmins": "xmins_horizon",
+            "p_start": "xstarts_horizon",
         }
     )
     next_rows = fixtures[fixtures["gw"] == next_gw].groupby("p_id")
@@ -1261,8 +1594,11 @@ def summarise(
         out.join(totals)
         .join(next_rows["xpts"].sum().rename("xpts_next_gw"))
         .join(next_rows["xmins"].sum().rename("xmins_next_gw"))
+        .join(next_rows["p_start"].sum().rename("xstarts_next_gw"))
+        .join(next_rows["p_start"].mean().rename("start_prob_next_gw"))
         .join(next_rows["availability"].min().rename("availability_next_gw"))
         .join(fixtures.groupby("p_id")["p_start"].max().rename("start_prob"))
+        .join(fixtures.groupby("p_id")["minutes_if_start"].mean().rename("minutes_if_start"))
         .join(counts)
         .join(rates.set_index("p_id"))
     )
@@ -1275,8 +1611,10 @@ def summarise(
             "xa_horizon",
             "xpens_horizon",
             "xmins_horizon",
+            "xstarts_horizon",
             "xpts_next_gw",
             "xmins_next_gw",
+            "xstarts_next_gw",
         ]
     }
     fill["fixtures_in_horizon"] = 0
