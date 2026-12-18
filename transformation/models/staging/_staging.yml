@@ -77,6 +77,14 @@ models:
           - accepted_values:
               values: ["Goal", "Penalty", "Own"]
 
+  - name: stg_pl_lineups
+    description: Team sheets from the Premier League match API (starting eleven and named bench), current season.
+    columns:
+      - name: role
+        tests:
+          - accepted_values:
+              values: ["start", "bench"]
+
   - name: stg_player_history_past
     description: Current-season players' previous Premier League seasons (FPL history_past).
     columns:

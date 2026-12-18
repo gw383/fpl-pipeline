@@ -34,6 +34,12 @@ sources:
           with its type ("Goal", "Penalty", "Own"). Player and team codes are
           the Opta codes FPL exposes as `code`. Loaded per matchweek, for the
           current season and (once) the two previous seasons.
+      - name: raw_pl_lineups
+        description: >
+          Premier League match API -- one row per player named in a team
+          sheet (role "start" or "bench"), per finished match. Codes are the
+          Opta codes FPL exposes as `code`. Loaded per matchweek, current
+          season.
       - name: raw_player_history_past
         description: >
           element-summary/<id> `history_past` -- one row per current player per

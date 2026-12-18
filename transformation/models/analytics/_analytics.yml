@@ -94,6 +94,22 @@ models:
       - dbt_utils.unique_combination_of_columns:
           combination_of_columns: [p_id, gw_id]
 
+  - name: player_matchday_squads
+    description: >
+      Fact -- per player per FPL gameweek, the matches he was named in his
+      team's matchday squad and the matches he started, from the Premier
+      League's team sheets. A player missing for a gameweek whose team
+      sheets are loaded wasn't in the squad. Lets the projection model tell
+      an absence (injured, suspended) from being dropped.
+    columns:
+      - name: matches_in_squad
+        tests: [not_null]
+      - name: matches_started
+        tests: [not_null]
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [p_id, gw_id]
+
   - name: manager_profile
     description: Dimension -- one row per tracked FPL manager (prefix m_).
     columns:

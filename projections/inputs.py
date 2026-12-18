@@ -30,7 +30,7 @@ QUERIES = {
         from analytics.players
     """,
     "fixtures": """
-        select f_id, f_gameweek, f_home_team, f_away_team
+        select f_id, f_gameweek, f_home_team, f_away_team, f_kickoff_time
         from analytics.fixtures
     """,
     "gameweeks": """
@@ -89,6 +89,25 @@ def _load_history(conn) -> pd.DataFrame | None:
     return history
 
 
+SQUADS_QUERY = "select p_id, gw_id, matches_in_squad, matches_started from analytics.player_matchday_squads"
+
+
+def _load_squads(conn) -> pd.DataFrame | None:
+    """Matchday squads from the team sheets, or None if they haven't been
+    loaded (the model then counts every game without minutes as not being
+    picked)."""
+    try:
+        squads = pd.read_sql(text(SQUADS_QUERY), conn)
+    except SQLAlchemyError as exc:
+        logger.warning("Team sheets unavailable (%s); minutes model can't tell injuries from being dropped", exc)
+        return None
+    if squads.empty:
+        logger.warning("No team sheets loaded; minutes model can't tell injuries from being dropped")
+        return None
+    squads.columns = [c.lower() for c in squads.columns]
+    return squads
+
+
 def load_inputs(engine: Engine | None = None) -> ModelInputs:
     """The analytics tables the model reads, with lower-case columns."""
     engine = engine or get_engine()
@@ -96,6 +115,7 @@ def load_inputs(engine: Engine | None = None) -> ModelInputs:
         frames = {name: pd.read_sql(text(sql), conn) for name, sql in QUERIES.items()}
         frames["penalties"] = _load_penalties(conn)
         frames["history"] = _load_history(conn)
+        frames["squads"] = _load_squads(conn)
     for name in QUERIES:
         frames[name].columns = [c.lower() for c in frames[name].columns]
     stats = frames["stats"]

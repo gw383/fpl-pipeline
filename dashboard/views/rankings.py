@@ -77,7 +77,8 @@ table = players[
         "rating",
         "xpts_next_gw",
         "xpts_horizon",
-        "xmins_next_gw",
+        "start_prob_next_gw",
+        "xstarts_horizon",
         *components,
         "xpts_per_million",
     ]
@@ -98,8 +99,20 @@ st.dataframe(
         "rating": st.column_config.ProgressColumn("Rating", min_value=0, max_value=10, format="%.1f", width=110),
         "xpts_next_gw": st.column_config.NumberColumn("Next GW", help="Expected points next gameweek", **points),
         "xpts_horizon": st.column_config.NumberColumn("Next 5", help="Expected points, next five gameweeks", **points),
-        "xmins_next_gw": st.column_config.NumberColumn(
-            "Mins", format="%.0f", width="small", help="Expected minutes next gameweek"
+        "start_prob_next_gw": st.column_config.ProgressColumn(
+            "Start next",
+            min_value=0,
+            max_value=1,
+            format="percent",
+            width="small",
+            help="Chance he starts next gameweek: rotation, injury flags, fixture congestion and players coming "
+            "back from an absence all count",
+        ),
+        "xstarts_horizon": st.column_config.NumberColumn(
+            "Starts",
+            format="%.1f",
+            width="small",
+            help="Expected starts over the next five gameweeks (out of his fixtures in them, usually five)",
         ),
         **{
             column: st.column_config.NumberColumn(label, help=f"{help_text}, next five gameweeks", **points)

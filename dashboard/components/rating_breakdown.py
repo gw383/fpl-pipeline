@@ -58,6 +58,20 @@ def _component_row(label: str, value: float, scale: float, tooltip: str) -> str:
     """
 
 
+def playing_time_note(row, fixtures: int) -> str:
+    """How much he's expected to play, in the terms a manager thinks in:
+    how many of his fixtures he should start, and how long he plays when he
+    does. (Expected minutes, the average of the two, reads as "he plays
+    half the game" when it really means "he starts three of the five".)"""
+    starts = _val(row, "xstarts_horizon")
+    minutes = _val(row, "minutes_if_start")
+    if fixtures <= 0 or starts < 0.05:
+        return "Not expected to start in this window."
+    return f"Expected to start {starts:.1f} of them" + (
+        f", playing about {minutes:.0f} minutes when he does." if minutes > 0 else "."
+    )
+
+
 def rating_breakdown_html(row, star: float) -> str:
     """Render the breakdown for one player_rating row. Components worth less
     than 0.05 points either way (e.g. saves for an outfield player) are
@@ -78,7 +92,8 @@ def rating_breakdown_html(row, star: float) -> str:
     availability = row.get("availability_next_gw")
     availability_note = ""
     if availability is not None and availability == availability and float(availability) < 0.999:
-        availability_note = f" &middot; {float(availability):.0%} chance of being available"
+        availability_note = f" ({float(availability):.0%} chance of being available)"
+    starts_note = playing_time_note(row, fixtures)
 
     return f"""
     <div style="padding:4px 0 2px 0;">
@@ -91,9 +106,9 @@ def rating_breakdown_html(row, star: float) -> str:
         </div>
         <div style="font-size:12px;color:{TEXT_MUTED};margin-bottom:12px;line-height:1.5;">
             Next gameweek: <b style="color:{TEXT_PRIMARY};">{_val(row, "xpts_next_gw"):.1f} pts</b>,
-            {_val(row, "xmins_next_gw"):.0f} expected minutes{availability_note}.<br>
-            Next {fixtures} fixture{"s" if fixtures != 1 else ""}: <b style="color:{TEXT_PRIMARY};">{horizon:.1f} pts</b>,
-            made up of:{penalty_note}
+            {_val(row, "start_prob_next_gw"):.0%} chance of starting{availability_note}.<br>
+            Next {fixtures} fixture{"s" if fixtures != 1 else ""}: <b style="color:{TEXT_PRIMARY};">{horizon:.1f} pts</b>.
+            {starts_note}<br>Made up of:{penalty_note}
         </div>
         {bars}
         <div style="font-size:11px;color:{TEXT_MUTED};margin-top:6px;">

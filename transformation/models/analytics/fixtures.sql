@@ -8,5 +8,6 @@ select
     home_score        as f_home_score,
     home_difficulty   as f_home_diff,
     away_difficulty   as f_away_diff,
-    finished          as f_finished
+    finished          as f_finished,
+    kickoff_time      as f_kickoff_time
 from {{ ref('stg_fixtures') }}
