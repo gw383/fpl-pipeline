@@ -12,7 +12,7 @@ is loaded first: without it there is nothing to show.
 
 import streamlit as st
 
-from database import DataUnavailable, current_data
+from database import DataUnavailable, current_data, drop_cache_if_code_changed
 from queries.team_data import get_gameweek_status
 from settings import ENVIRONMENT, ICON, LOGO, PAGE_TITLE, REPO_URL
 from theme import environment_badge_html, footer_html, inject_base_css
@@ -20,6 +20,7 @@ from theme import environment_badge_html, footer_html, inject_base_css
 st.set_page_config(page_title=PAGE_TITLE, page_icon=str(ICON), layout="wide")
 st.markdown(inject_base_css(), unsafe_allow_html=True)
 st.logo(str(LOGO), size="large")
+drop_cache_if_code_changed()  # new code shouldn't be served results cached by the old
 
 try:
     data = current_data()

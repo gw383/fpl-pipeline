@@ -40,13 +40,55 @@ from db import get_engine as build_engine  # noqa: E402
 
 __all__ = [
     "DataUnavailable",
+    "code_version",
     "current_data",
+    "drop_cache_if_code_changed",
     "get_engine",
     "live_database_configured",
     "run_live_query",
     "run_query",
     "table_exists",
 ]
+
+# ---------------------------------------------------------------------------
+# Cached results and code changes
+# ---------------------------------------------------------------------------
+
+DASHBOARD_DIR = Path(__file__).resolve().parent
+_version_lock = threading.Lock()
+
+
+def code_version(root: Path = DASHBOARD_DIR) -> str:
+    """A fingerprint of the dashboard's Python files (path, size and
+    modification time): it changes whenever new code is deployed."""
+    files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+    stamps = [f"{p.relative_to(root).as_posix()}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in files]
+    return str(hash("|".join(stamps)))
+
+
+@st.cache_resource
+def _cache_state() -> dict[str, str]:
+    return {}
+
+
+def drop_cache_if_code_changed() -> None:
+    """Drop every cached query result when the dashboard's code has changed.
+
+    ``st.cache_data`` keys a function's results on its own source, not on
+    the module constants it uses, and a hosted app picks up new code without
+    restarting. So a query whose SQL comes from a shared constant (e.g.
+    RATING_COLUMNS) kept returning results cached by the old code, without
+    the columns the new code expects, until the data next changed. Called
+    at the top of every page view; on a fresh process it clears an already
+    empty cache.
+    """
+    version = code_version()
+    state = _cache_state()
+    with _version_lock:
+        if state.get("code") != version:
+            st.cache_data.clear()
+            state["code"] = version
+
 
 # ---------------------------------------------------------------------------
 # The data file
@@ -59,7 +101,6 @@ def _download(url: str) -> DataFile:
 
 
 _served_version: str | None = None
-_version_lock = threading.Lock()
 
 
 def current_data() -> DataFile:
