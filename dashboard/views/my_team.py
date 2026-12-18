@@ -1,5 +1,7 @@
 """My Team: any FPL manager's season so far, current squad on the pitch
-(with captaincy and expected points), bench and recent transfers.
+(with captaincy and expected points), bench and recent transfers, and a
+planner for the next gameweek (transfers, team, captain; see
+components/transfer_planner.py).
 
 Enter a manager ID: if they're already saved they're shown straight away
 from the dashboard's data file; otherwise they're fetched from the FPL API,
@@ -11,6 +13,7 @@ file.
 import pandas as pd
 import streamlit as st
 
+from components import transfer_planner
 from components.card import card
 from components.layout import side_by_side
 from components.metric_card import metric_row
@@ -276,3 +279,14 @@ with transfers_col, card("my_team-2"):
         for _, row in transfers.iterrows()
     )
     st.html(rows)
+
+# ---------------------------------------------------------------------------
+# Planning the next gameweek
+# ---------------------------------------------------------------------------
+
+st.html('<div style="height:26px;"></div>')
+transfer_planner.render(
+    entry_id,
+    saved_squad=[int(p) for p in squad["p_id"]],
+    saved_bank=_int_or(profile_row["m_bank"], 0),
+)

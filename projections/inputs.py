@@ -163,10 +163,15 @@ def _replace_table(conn, df: pd.DataFrame, table: str) -> None:
     df.to_sql(table, conn, schema=SCHEMA, index=False, chunksize=1000)
 
 
-def write_projection(projection: Projection, players: pd.DataFrame, engine: Engine | None = None) -> None:
-    """Replace analytics.player_rating, analytics.player_projection and
-    analytics.team_rating in one transaction, so the dashboard never sees a
-    half-written set."""
+def write_projection(
+    projection: Projection,
+    players: pd.DataFrame,
+    engine: Engine | None = None,
+    gameweeks: pd.DataFrame | None = None,
+) -> None:
+    """Replace analytics.player_rating, analytics.player_projection,
+    analytics.team_rating and (when given) analytics.player_gameweek_projection
+    in one transaction, so the dashboard never sees a half-written set."""
     engine = engine or get_engine()
     run_at = pd.Timestamp.now(tz="UTC").tz_localize(None)
     names = players.set_index("p_id")["p_full_name"]
@@ -180,6 +185,12 @@ def write_projection(projection: Projection, players: pd.DataFrame, engine: Engi
         _replace_table(conn, rating, "player_rating")
         _replace_table(conn, fixtures, "player_projection")
         _replace_table(conn, teams, "team_rating")
+        if gameweeks is not None:
+            _replace_table(
+                conn,
+                gameweeks.assign(as_of_gw=projection.as_of_gw, model_run_at=run_at),
+                "player_gameweek_projection",
+            )
     logger.info(
         "Wrote %d player ratings, %d player-fixture projections and %d team ratings (from gameweek %d)",
         len(rating),
