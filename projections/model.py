@@ -179,7 +179,10 @@ class ModelConfig:
     # A regular who loses his place is often still on the bench:
     # lead_sub_share of the starts the drift takes away become substitute
     # appearances (and a squad player's extra starts come partly out of his
-    # appearances from the bench).
+    # appearances from the bench). Goalkeepers are left out: a first-choice
+    # keeper started 96% of matches however far ahead (rarely rotated, and
+    # rarely replaced).
+    lead_positions: tuple[int, ...] = (2, 3, 4)
     lead_start_step: float = 0.80
     lead_start_keep: float = 0.95
     lead_start_target: float = 0.25
@@ -1566,6 +1569,7 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
 
     # Lead time: further ahead, today's selection record says less.
     lead = f["gw"].map(dict(zip(horizon["gw"], horizon["gw_index"], strict=True))).astype(int)
+    lead = lead.where(f["p_position"].isin(cfg.lead_positions), 0)
     target = cfg.lead_start_target
     kept = np.where(lead > 0, cfg.lead_start_step * cfg.lead_start_keep ** (lead - 1).clip(lower=0), 1.0)
     drifted = target + (f["p_start"] - target) * kept

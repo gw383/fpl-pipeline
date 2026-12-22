@@ -500,3 +500,12 @@ def test_a_regular_who_loses_his_place_is_often_on_the_bench():
     regulars = later & (flat["p_start"] > 0.8)
     assert (drift.loc[regulars, "p_sub"] > flat.loc[regulars, "p_sub"]).all()
     assert (drift["p_start"] + drift["p_sub"] <= drift["availability"] + 1e-9).all()
+
+
+def test_goalkeepers_do_not_drift():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures.set_index(["p_id", "f_id"])
+    drift = project(league(), 3).fixtures.set_index(["p_id", "f_id"])
+    keepers = league().players.query("p_position == 1")["p_id"]
+    rows = drift.index.get_level_values("p_id").isin(keepers)
+    np.testing.assert_allclose(drift.loc[rows, "p_start"], flat.loc[drift.index[rows], "p_start"])

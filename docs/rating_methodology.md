@@ -142,6 +142,7 @@ So from the second gameweek ahead:
 - **His chance of starting when fit moves towards 25%** (`lead_start_target`): it keeps 80% of the gap in the second gameweek (`lead_start_step`) and 95% more of it each gameweek after that (`lead_start_keep`). A 94% regular is about 80% two weeks out, 72% five weeks out and 62% ten weeks out, before availability.
 - **A regular who loses his place is often still on the bench.** 40% of the starts this takes away become substitute appearances (`lead_sub_share`); the team sheets show about 35–45% of a regular's missed starts are. A squad player's extra starts come partly out of his appearances from the bench.
 - **His availability falls by 1% a week** (`lead_attrition_keep = 0.99`): injuries and suspensions that haven't happened yet.
+- **Goalkeepers are left out** (`lead_positions`): a first-choice keeper started 96% of matches however far ahead, as keepers are rarely rotated and rarely replaced. Drifting them too had Alisson and Pickford's starts falling by a quarter over ten weeks.
 - **Next man up** then hands the starts lost by regulars to team-mates in the same position, so each team still starts about eleven.
 
 The next gameweek is unchanged, so the one-week backtest below is too. Replaying predictions up to ten gameweeks ahead from gameweeks 4–12:
@@ -149,11 +150,11 @@ The next gameweek is unchanged, so the one-week backtest below is too. Replaying
 | | Start prediction (Brier) | Points (squared error per player-gameweek) | Points bias |
 |---|---|---|---|
 | 2–5 gameweeks ahead, before (flat) | 0.2168 | 7.538 | +0.11 |
-| **2–5 gameweeks ahead, now** | **0.1951** | **7.320** | −0.05 |
+| **2–5 gameweeks ahead, now** | **0.1943** | **7.315** | −0.03 |
 | 6–10 gameweeks ahead, before (flat) | 0.2581 | 8.216 | +0.15 |
-| **6–10 gameweeks ahead, now** | **0.2161** | **7.755** | −0.12 |
+| **6–10 gameweeks ahead, now** | **0.2135** | **7.751** | −0.09 |
 
-Players' total points over ten gameweeks are predicted with an RMSE of 12.99 instead of 14.06. Every gain is well outside the noise (paired, clustered by player: 4–9 standard errors). A plain weekly decay tuned on two to five weeks ahead did about as well there, but by ten weeks it had nailed players starting 53% when they started 68%; a step and then a slow drift fits both. Settings chosen on origins 4–7 alone also won on origins 8–12, which they hadn't seen.
+Players' total points over ten gameweeks are predicted with an RMSE of 12.95 instead of 14.06, and their rank correlation with what happened rises from 0.550 to 0.564. Every gain is well outside the noise (paired, clustered by player: 4–9 standard errors). A plain weekly decay tuned on two to five weeks ahead did about as well there, but by ten weeks it had nailed players starting 53% when they started 68%; a step and then a slow drift fits both. Settings chosen on origins 4–7 alone also won on origins 8–12, which they hadn't seen.
 
 #### How the dashboard shows it
 
