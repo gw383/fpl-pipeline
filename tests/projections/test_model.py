@@ -511,3 +511,12 @@ def test_goalkeepers_do_not_drift():
     keepers = league().players.query("p_position == 1")["p_id"]
     rows = drift.index.get_level_values("p_id").isin(keepers)
     np.testing.assert_allclose(drift.loc[rows, "p_start"], flat.loc[drift.index[rows], "p_start"])
+
+
+def test_start_chance_when_fit_ignores_the_lead_time_drift():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures
+    drift = project(league(), 3).fixtures
+    # It describes his role now, which the drift doesn't change.
+    np.testing.assert_allclose(drift["start_prob_if_fit"], flat["start_prob_if_fit"])
+    assert not np.allclose(drift["p_start"], flat["p_start"])

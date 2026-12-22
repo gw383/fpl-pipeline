@@ -143,6 +143,7 @@ So from the second gameweek ahead:
 - **A regular who loses his place is often still on the bench.** 40% of the starts this takes away become substitute appearances (`lead_sub_share`); the team sheets show about 35–45% of a regular's missed starts are. A squad player's extra starts come partly out of his appearances from the bench.
 - **His availability falls by 1% a week** (`lead_attrition_keep = 0.99`): injuries and suspensions that haven't happened yet.
 - **Goalkeepers are left out** (`lead_positions`): a first-choice keeper started 96% of matches however far ahead, as keepers are rarely rotated and rarely replaced. Drifting them too had Alisson and Pickford's starts falling by a quarter over ten weeks.
+- **His chance of starting when fit, `start_prob_if_fit`** (the Rankings page's "if starting" threshold), leaves the drift out: it describes his role now, so squad players don't pass the threshold just because a fixture is far ahead.
 - **Next man up** then hands the starts lost by regulars to team-mates in the same position, so each team still starts about eleven.
 
 The next gameweek is unchanged, so the one-week backtest below is too. Replaying predictions up to ten gameweeks ahead from gameweeks 4–12:
