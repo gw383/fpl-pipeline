@@ -168,6 +168,24 @@ class ModelConfig:
     # Availability: a flagged player with no chance of playing given.
     flagged_default_chance: float = 0.5
 
+    # Lead time. A player's record says who starts now; the further ahead,
+    # the more injuries, suspensions, lost places and rotation there will
+    # have been that nothing knows about yet. Most of that shows within a
+    # couple of weeks, then it builds slowly: from the second gameweek ahead
+    # his chance of starting when fit keeps lead_start_step of its distance
+    # from lead_start_target, and lead_start_keep more of it for each
+    # gameweek after that; his availability is multiplied by
+    # lead_attrition_keep per gameweek beyond the next (1.0 turns any off).
+    # A regular who loses his place is often still on the bench:
+    # lead_sub_share of the starts the drift takes away become substitute
+    # appearances (and a squad player's extra starts come partly out of his
+    # appearances from the bench).
+    lead_start_step: float = 0.80
+    lead_start_keep: float = 0.95
+    lead_start_target: float = 0.25
+    lead_attrition_keep: float = 0.99
+    lead_sub_share: float = 0.4
+
     # Bonus: the BPS -> expected bonus curve is learned from this season's
     # 60+ minute appearances once there are this many of them.
     bonus_curve_min_rows: int = 300
@@ -1545,6 +1563,15 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
     by_gw["before_previous"] = by_gw.groupby("p_id")["before_previous"].cummax()
     f = f.merge(by_gw.drop(columns="availability"), on=["p_id", "gw"], how="left")
     f["return_factor"] = return_factor(absent, f["available_by"], f["previous"], f["before_previous"], cfg)
+
+    # Lead time: further ahead, today's selection record says less.
+    lead = f["gw"].map(dict(zip(horizon["gw"], horizon["gw_index"], strict=True))).astype(int)
+    target = cfg.lead_start_target
+    kept = np.where(lead > 0, cfg.lead_start_step * cfg.lead_start_keep ** (lead - 1).clip(lower=0), 1.0)
+    drifted = target + (f["p_start"] - target) * kept
+    f["p_sub"] = (f["p_sub"] + cfg.lead_sub_share * (f["p_start"] - drifted)).clip(lower=0.0, upper=1.0 - drifted)
+    f["p_start"] = drifted
+    f["availability"] = f["availability"] * cfg.lead_attrition_keep**lead
 
     # Fixture congestion: little rest moves everyone's chance of starting
     # towards a coin flip.
