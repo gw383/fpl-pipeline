@@ -168,6 +168,27 @@ class ModelConfig:
     # Availability: a flagged player with no chance of playing given.
     flagged_default_chance: float = 0.5
 
+    # Lead time. A player's record says who starts now; the further ahead,
+    # the more injuries, suspensions, lost places and rotation there will
+    # have been that nothing knows about yet. Most of that shows within a
+    # couple of weeks, then it builds slowly: from the second gameweek ahead
+    # his chance of starting when fit keeps lead_start_step of its distance
+    # from lead_start_target, and lead_start_keep more of it for each
+    # gameweek after that; his availability is multiplied by
+    # lead_attrition_keep per gameweek beyond the next (1.0 turns any off).
+    # A regular who loses his place is often still on the bench:
+    # lead_sub_share of the starts the drift takes away become substitute
+    # appearances (and a squad player's extra starts come partly out of his
+    # appearances from the bench). Goalkeepers are left out: a first-choice
+    # keeper started 96% of matches however far ahead (rarely rotated, and
+    # rarely replaced).
+    lead_positions: tuple[int, ...] = (2, 3, 4)
+    lead_start_step: float = 0.80
+    lead_start_keep: float = 0.95
+    lead_start_target: float = 0.25
+    lead_attrition_keep: float = 0.99
+    lead_sub_share: float = 0.4
+
     # Bonus: the BPS -> expected bonus curve is learned from this season's
     # 60+ minute appearances once there are this many of them.
     bonus_curve_min_rows: int = 300
@@ -1439,6 +1460,33 @@ def score_fixtures(
     return f, bonus_scale
 
 
+def _selection(
+    f: pd.DataFrame,
+    p_start: pd.Series,
+    p_sub: pd.Series,
+    available: pd.Series,
+    starters: pd.DataFrame | None,
+    cfg: ModelConfig,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Each player-fixture's chance of starting and of coming off the bench,
+    from his chances when fit: congestion, the return from an absence,
+    availability, then next man up (when ``starters`` is given). Also
+    returns his chance of starting when fit before availability."""
+    congested = f["rest_days"] < cfg.congestion_rest_days
+    p_start = pd.Series(
+        np.where(congested, p_start - cfg.congestion_shift * (p_start - cfg.congestion_target), p_start),
+        index=f.index,
+    )
+    p_start = p_start * f["return_factor"]
+    when_fit = p_start
+    g = f.assign(p_start=p_start * available, p_sub=p_sub * available, availability=available)
+    if starters is not None:
+        g["p_start"] = next_man_up(g, starters, cfg)
+        # A start replaces a sub appearance, not adds to it.
+        g["p_sub"] = np.minimum(g["p_sub"], (available - g["p_start"]).clip(lower=0.0))
+    return g["p_start"], g["p_sub"], when_fit
+
+
 def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) -> Projection:
     """Expected points for every player in every fixture of the
     ``cfg.horizon`` gameweeks from ``as_of_gw``, using only data from
@@ -1550,26 +1598,28 @@ def project(inputs: ModelInputs, as_of_gw: int, cfg: ModelConfig | None = None) 
     # towards a coin flip.
     rest = rest_days(inputs.fixtures)
     f = f.merge(rest, on=["f_id", "team_id"], how="left")
-    congested = f["rest_days"] < cfg.congestion_rest_days
-    f["p_start"] = np.where(
-        congested, f["p_start"] - cfg.congestion_shift * (f["p_start"] - cfg.congestion_target), f["p_start"]
-    )
-    f["p_start"] = f["p_start"] * f["return_factor"]
+    starters = starters_per_match(inputs, as_of_gw, cfg) if cfg.use_next_man_up else None
 
-    f["p_start_fit"] = f["p_start"]  # his chance of starting when fit, before any absence
-    p_start = f["p_start"] * f["availability"]
-    p_sub = f["p_sub"] * f["availability"]
-    f["p_start"], f["p_sub"] = p_start, p_sub
-    if cfg.use_next_man_up:
-        f["p_start"] = next_man_up(f, starters_per_match(inputs, as_of_gw, cfg), cfg)
-        # A start replaces a sub appearance, not adds to it.
-        f["p_sub"] = np.minimum(f["p_sub"], (f["availability"] - f["p_start"]).clip(lower=0.0))
-    # Chance he starts when he's available: the rotation risk alone, with any
-    # extra starts from team-mates being out. A player who's out uses his
-    # usual chance, so a regular starter still counts as one while injured.
+    # His chance of starting when he's available, as things stand: the
+    # rotation risk alone, with any extra starts from team-mates being out.
+    # A player who's out uses his usual chance, so a regular starter still
+    # counts as one while injured. It describes his role now, so it leaves
+    # out the lead-time drift below: a squad player doesn't become a 35%
+    # starter just by being far ahead.
+    now_start, _, now_fit = _selection(f, f["p_start"], f["p_sub"], f["availability"], starters, cfg)
     fit = f["availability"] > 0.05
-    f["start_prob_if_fit"] = np.where(fit, f["p_start"] / f["availability"].where(fit, 1.0), f["p_start_fit"])
+    f["start_prob_if_fit"] = np.where(fit, now_start / f["availability"].where(fit, 1.0), now_fit)
     f["start_prob_if_fit"] = f["start_prob_if_fit"].clip(0.0, 1.0)
+
+    # Lead time: further ahead, today's selection record says less.
+    lead = f["gw"].map(dict(zip(horizon["gw"], horizon["gw_index"], strict=True))).astype(int)
+    lead = lead.where(f["p_position"].isin(cfg.lead_positions), 0)
+    target = cfg.lead_start_target
+    kept = np.where(lead > 0, cfg.lead_start_step * cfg.lead_start_keep ** (lead - 1).clip(lower=0), 1.0)
+    drifted = target + (f["p_start"] - target) * kept
+    p_sub = (f["p_sub"] + cfg.lead_sub_share * (f["p_start"] - drifted)).clip(lower=0.0, upper=1.0 - drifted)
+    f["availability"] = f["availability"] * cfg.lead_attrition_keep**lead
+    f["p_start"], f["p_sub"], f["p_start_fit"] = _selection(f, drifted, p_sub, f["availability"], starters, cfg)
 
     f, bonus_scale = score_fixtures(f, f["p_start"], f["p_sub"], bonus, cfg)
     # The same fixture if he starts whenever he's fit: no rotation, no coming

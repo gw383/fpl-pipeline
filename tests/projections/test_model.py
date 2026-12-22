@@ -475,3 +475,48 @@ def test_a_longer_horizon_leaves_the_first_gameweeks_unchanged():
     merged = short.merge(long, on=["p_id", "f_id"], suffixes=("", "_long"))
     assert len(merged) == len(short)
     np.testing.assert_allclose(merged["xpts"], merged["xpts_long"])
+
+
+def test_further_ahead_starts_drift_towards_the_middle():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures.set_index(["p_id", "f_id"])
+    drift = project(league(), 3).fixtures.set_index(["p_id", "f_id"])
+    first = drift["gw"] == drift["gw"].min()
+    # The next gameweek is exactly as before.
+    np.testing.assert_allclose(drift.loc[first, "xpts"], flat.loc[first, "xpts"])
+    # Later, a regular's chance of starting falls, a bit further each week.
+    outfield = drift.index.get_level_values("p_id").isin(league().players.query("p_position != 1")["p_id"])
+    later = drift[~first & outfield]
+    regulars = flat.loc[later.index, "p_start"] > 0.8
+    assert (later.loc[regulars, "p_start"] < flat.loc[later.index][regulars]["p_start"]).all()
+    by_gw = later[later["p_start"].groupby(level="p_id").transform("max") > 0.8].groupby("gw")["p_start"].mean()
+    assert by_gw.is_monotonic_decreasing
+
+
+def test_a_regular_who_loses_his_place_is_often_on_the_bench():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures.set_index(["p_id", "f_id"])
+    drift = project(league(), 3).fixtures.set_index(["p_id", "f_id"])
+    outfield = drift.index.get_level_values("p_id").isin(league().players.query("p_position != 1")["p_id"])
+    later = (drift["gw"] > drift["gw"].min()) & outfield
+    regulars = later & (flat["p_start"] > 0.8)
+    assert (drift.loc[regulars, "p_sub"] > flat.loc[regulars, "p_sub"]).all()
+    assert (drift["p_start"] + drift["p_sub"] <= drift["availability"] + 1e-9).all()
+
+
+def test_goalkeepers_do_not_drift():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures.set_index(["p_id", "f_id"])
+    drift = project(league(), 3).fixtures.set_index(["p_id", "f_id"])
+    keepers = league().players.query("p_position == 1")["p_id"]
+    rows = drift.index.get_level_values("p_id").isin(keepers)
+    np.testing.assert_allclose(drift.loc[rows, "p_start"], flat.loc[drift.index[rows], "p_start"])
+
+
+def test_start_chance_when_fit_ignores_the_lead_time_drift():
+    off = replace(ModelConfig(), lead_start_step=1.0, lead_start_keep=1.0, lead_attrition_keep=1.0, lead_sub_share=0.0)
+    flat = project(league(), 3, off).fixtures
+    drift = project(league(), 3).fixtures
+    # It describes his role now, which the drift doesn't change.
+    np.testing.assert_allclose(drift["start_prob_if_fit"], flat["start_prob_if_fit"])
+    assert not np.allclose(drift["p_start"], flat["p_start"])

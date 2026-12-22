@@ -133,6 +133,30 @@ FPL's availability flags give the chance he's available:
 
 His chance of starting each fixture is then **available × starts-when-available** (after the return, congestion and next-man-up adjustments). Expected minutes = P(start) × minutes when starting + P(sub) × minutes from the bench.
 
+#### Further ahead
+
+Everything above describes a player's situation **now**. The further ahead a fixture is, the more will have happened that nothing knows about yet: new injuries and suspensions, players losing or winning their place, a new manager. Replayed from each gameweek from the 4th to the 12th, players the model gave a 94% chance of starting started 87% of the next gameweek's matches (partly injuries the backtest can't see), 82% two weeks on, 78% five weeks on and 68% ten weeks on. Most of the drop comes in the first couple of weeks; after that it builds slowly. A flat projection over-counted nailed players' starts and points in every multi-week ranking, and under-counted the players who inherit their starts.
+
+So from the second gameweek ahead:
+
+- **His chance of starting when fit moves towards 25%** (`lead_start_target`): it keeps 80% of the gap in the second gameweek (`lead_start_step`) and 95% more of it each gameweek after that (`lead_start_keep`). A 94% regular is about 80% two weeks out, 72% five weeks out and 62% ten weeks out, before availability.
+- **A regular who loses his place is often still on the bench.** 40% of the starts this takes away become substitute appearances (`lead_sub_share`); the team sheets show about 35–45% of a regular's missed starts are. A squad player's extra starts come partly out of his appearances from the bench.
+- **His availability falls by 1% a week** (`lead_attrition_keep = 0.99`): injuries and suspensions that haven't happened yet.
+- **Goalkeepers are left out** (`lead_positions`): a first-choice keeper started 96% of matches however far ahead, as keepers are rarely rotated and rarely replaced. Drifting them too had Alisson and Pickford's starts falling by a quarter over ten weeks.
+- **His chance of starting when fit, `start_prob_if_fit`** (the Rankings page's "if starting" threshold), leaves the drift out: it describes his role now, so squad players don't pass the threshold just because a fixture is far ahead.
+- **Next man up** then hands the starts lost by regulars to team-mates in the same position, so each team still starts about eleven.
+
+The next gameweek is unchanged, so the one-week backtest below is too. Replaying predictions up to ten gameweeks ahead from gameweeks 4–12:
+
+| | Start prediction (Brier) | Points (squared error per player-gameweek) | Points bias |
+|---|---|---|---|
+| 2–5 gameweeks ahead, before (flat) | 0.2168 | 7.538 | +0.11 |
+| **2–5 gameweeks ahead, now** | **0.1943** | **7.315** | −0.03 |
+| 6–10 gameweeks ahead, before (flat) | 0.2581 | 8.216 | +0.15 |
+| **6–10 gameweeks ahead, now** | **0.2135** | **7.751** | −0.09 |
+
+Players' total points over ten gameweeks are predicted with an RMSE of 12.95 instead of 14.06, and their rank correlation with what happened rises from 0.550 to 0.564. Every gain is well outside the noise (paired, clustered by player: 4–9 standard errors). A plain weekly decay tuned on two to five weeks ahead did about as well there, but by ten weeks it had nailed players starting 53% when they started 68%; a step and then a slow drift fits both. Settings chosen on origins 4–7 alone also won on origins 8–12, which they hadn't seen.
+
 #### How the dashboard shows it
 
 Expected minutes are an average of two very different outcomes: a regular who should start three of the next five and play 90 in each has 54 expected minutes, which reads as "plays about half a game". So the dashboard shows the two numbers it's made of: his **chance of starting** next gameweek, **expected starts** over the next five, and **minutes when he starts**.
@@ -202,7 +226,7 @@ A gameweek's expected points is the sum over the player's fixtures in it: zero f
 
 **If starting.** Each fixture is also scored as if the player starts whenever he's fit: P(start) = availability, no appearances off the bench, everything else the same (his bonus keeps the fixture's scaling, as only he changes). This is the Rankings page's "if starting" view. It is shown only for players whose chance of starting when available, `start_prob_if_fit` (expected starts ÷ availability, including extra starts when team-mates are out), is at least a threshold. Per-90 rates from a handful of cameo minutes aren't shrunk enough to stand in for a starter's, so without it the top of the list is squad players. With it, the view asks: who scores most if he gets the starts he realistically could?
 
-**Ten gameweeks ahead.** `player_gameweek_projection` holds the next ten gameweeks per player. Nothing in a fixture's projection depends on how many fixtures come after it, so its first five gameweeks are exactly the ratings' "next 5". Further out the uncertainty is wider (injuries, form and team news that haven't happened yet), but the projection is a fair central estimate.
+**Ten gameweeks ahead.** `player_gameweek_projection` holds the next ten gameweeks per player. Nothing in a fixture's projection depends on how many fixtures come after it, so its first five gameweeks are exactly the ratings' "next 5". Further out, starts drift towards the middle and availability falls a little each week (see [Further ahead](#further-ahead)), because injuries, lost places and team news that haven't happened yet make today's selection record less certain.
 
 ## The star rating
 
